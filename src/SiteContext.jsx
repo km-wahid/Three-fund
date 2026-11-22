@@ -25,11 +25,17 @@ export function SiteProvider({ children }) {
   const [error, setError] = useState('')
   useEffect(() => {
     const load = () => api('/api/settings').then((data) => { setSettings(data); setError('') }).catch((reason) => { setError(reason.message); setSettings((current) => current || fallbackSettings) })
+    let version = ''
+    const poll = () => api('/api/content-version').then((next) => {
+      if (version && next !== version) { load(); window.dispatchEvent(new Event('site-content-updated')) }
+      version = next
+    }).catch(() => {})
     const updates = new EventSource('/api/updates')
     updates.onmessage = () => { load(); window.dispatchEvent(new Event('site-content-updated')) }
-    load()
+    load(); poll()
+    const timer = window.setInterval(poll, 10000)
     window.addEventListener('focus', load)
-    return () => { updates.close(); window.removeEventListener('focus', load) }
+    return () => { updates.close(); window.clearInterval(timer); window.removeEventListener('focus', load) }
   }, [])
   useEffect(() => {
     const update = () => { document.documentElement.dataset.visibility = document.hidden ? 'hidden' : 'visible' }

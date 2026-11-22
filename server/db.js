@@ -3,6 +3,7 @@ import path from 'node:path'
 import Database from 'better-sqlite3'
 import { config } from './config.js'
 import { defaultSettings } from './defaults.js'
+export { getSettings, saveSettings } from './settings-db.js'
 
 export function openDatabase(filename = config.databasePath) {
   if (filename !== ':memory:') fs.mkdirSync(path.dirname(filename), { recursive: true })
@@ -12,7 +13,6 @@ export function openDatabase(filename = config.databasePath) {
   migrate(db)
   return db
 }
-
 export function migrate(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -50,23 +50,4 @@ export function migrate(db) {
     for (const [key, value] of Object.entries(defaultSettings)) insert.run(key, JSON.stringify(value))
   })
   transaction()
-}
-
-export function getSettings(db) {
-  const result = { ...defaultSettings }
-  for (const row of db.prepare('SELECT key, value FROM settings').all()) {
-    try { result[row.key] = JSON.parse(row.value) } catch { result[row.key] = row.value }
-  }
-  return result
-}
-
-export function saveSettings(db, settings) {
-  const statement = db.prepare(`
-    INSERT INTO settings (key, value) VALUES (?, ?)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value
-  `)
-  db.transaction(() => {
-    for (const [key, value] of Object.entries(settings)) statement.run(key, JSON.stringify(value))
-  })()
-  return getSettings(db)
 }

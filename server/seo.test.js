@@ -21,31 +21,31 @@ function fixture() {
   return db
 }
 
-test('builds project and post metadata without exposing drafts', () => {
+test('builds project and post metadata without exposing drafts', async () => {
   const db = fixture()
-  const project = pageMeta(db, '/portfolio/a-film', 'https://portfolio.example')
+  const project = await pageMeta(db, '/portfolio/a-film', 'https://portfolio.example')
   assert.match(project.title, /A Film & Story/)
   assert.equal(project.image, 'https://i.ytimg.com/vi/M7lc1UVf-VE/hqdefault.jpg')
-  assert.equal(pageMeta(db, '/blog/editing-notes', 'https://portfolio.example').type, 'article')
-  assert.equal(pageMeta(db, '/blog/draft', 'https://portfolio.example').status, 404)
+  assert.equal((await pageMeta(db, '/blog/editing-notes', 'https://portfolio.example')).type, 'article')
+  assert.equal((await pageMeta(db, '/blog/draft', 'https://portfolio.example')).status, 404)
   db.close()
 })
 
-test('injects escaped crawler metadata and admin noindex', () => {
+test('injects escaped crawler metadata and admin noindex', async () => {
   const db = fixture()
   const template = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8')
-  const meta = pageMeta(db, '/portfolio/a-film', 'https://portfolio.example')
+  const meta = await pageMeta(db, '/portfolio/a-film', 'https://portfolio.example')
   const html = injectMeta(template, meta, '/portfolio/a-film', 'https://portfolio.example')
   assert.match(html, /A Film &amp; Story/)
   assert.match(html, /ytimg.*hqdefault\.jpg/)
   assert.match(html, /rel="canonical" href="https:\/\/portfolio\.example\/portfolio\/a-film"/)
-  assert.equal(pageMeta(db, '/studio-admin', 'https://portfolio.example').robots, 'noindex, nofollow')
+  assert.equal((await pageMeta(db, '/studio-admin', 'https://portfolio.example')).robots, 'noindex, nofollow')
   db.close()
 })
 
-test('generates sitemap from fixed routes, projects, and published posts', () => {
+test('generates sitemap from fixed routes, projects, and published posts', async () => {
   const db = fixture()
-  const xml = sitemapXml(db, 'https://portfolio.example')
+  const xml = await sitemapXml(db, 'https://portfolio.example')
   assert.match(xml, /<loc>https:\/\/portfolio\.example<\/loc>/)
   assert.match(xml, /portfolio\/a-film/)
   assert.match(xml, /blog\/editing-notes/)

@@ -8,7 +8,7 @@ import sharp from "sharp";
 import bcrypt from "bcrypt";
 import { categories, defaultSettings, fonts } from "./defaults.js";
 import { config as defaultConfig } from "./config.js";
-import { getSettings, saveSettings } from "./db.js";
+import { getSettings, saveSettings } from "./settings-db.js";
 import { extractYouTubeId, youtubeThumbnail } from "./youtube.js";
 import { sitemapXml } from "./seo.js";
 
@@ -40,13 +40,13 @@ function slugify(value) {
   );
 }
 
-function uniqueSlug(db, table, title, excludeId) {
+async function uniqueSlug(db, table, title, excludeId) {
   const base = slugify(title);
   let slug = base;
   let index = 2;
   const query = db.prepare(`SELECT id FROM ${table} WHERE slug = ?`);
   while (true) {
-    const found = query.get(slug);
+    const found = await query.get(slug);
     if (!found || found.id === Number(excludeId)) return slug;
     slug = `${base}-${index++}`;
   }
@@ -286,7 +286,7 @@ function sanitizeSettings(input, current) {
 
 export function createApp(db, options = {}) {
   const config = { ...defaultConfig, ...options };
-  fs.mkdirSync(config.uploadDir, { recursive: true });
+  if (!options.blobStore) fs.mkdirSync(config.uploadDir, { recursive: true });
   const app = express();
   if (config.trustProxy) app.set("trust proxy", 1);
   app.disable("x-powered-by");
@@ -300,13 +300,23 @@ export function createApp(db, options = {}) {
     next();
   });
   app.use(express.json({ limit: "1mb" }));
-  app.use(
-    "/uploads",
-    express.static(config.uploadDir, {
-      fallthrough: false,
-      maxAge: config.production ? "1y" : 0,
-    }),
-  );
+  if (options.blobStore) {
+    app.get("/uploads/:filename", async (req, res) => {
+      if (!/^[a-f0-9-]+\.webp$/i.test(req.params.filename)) return res.sendStatus(404);
+      const image = await options.blobStore.get(req.params.filename, { type: "arrayBuffer" });
+      if (!image) return res.sendStatus(404);
+      res.set({ "Content-Type": "image/webp", "Cache-Control": "public, max-age=31536000, immutable" });
+      res.send(Buffer.from(image));
+    });
+  } else {
+    app.use(
+      "/uploads",
+      express.static(config.uploadDir, {
+        fallthrough: false,
+        maxAge: config.production ? "1y" : 0,
+      }),
+    );
+  }
   app.use("/studio-admin", (_req, res, next) => {
     res.set("X-Robots-Tag", "noindex, nofollow");
     next();
@@ -320,8 +330,8 @@ export function createApp(db, options = {}) {
         `User-agent: *\nDisallow: /studio-admin\nSitemap: ${publicBase(req)}/sitemap.xml\n`,
       ),
   );
-  app.get("/sitemap.xml", (req, res) =>
-    res.type("application/xml").send(sitemapXml(db, publicBase(req))),
+  app.get("/sitemap.xml", async (req, res) =>
+    res.type("application/xml").send(await sitemapXml(db, publicBase(req))),
   );
 
   const allowedOrigin = (req) => {
@@ -356,10 +366,10 @@ export function createApp(db, options = {}) {
     skip: () => Boolean(options.disableRateLimit),
   });
 
-  function readSession(req, _res, next) {
+  async function readSession(req, _res, next) {
     const token = parseCookies(req.headers.cookie).portfolio_session;
     if (!token) return next();
-    const session = db
+    const session = await db
       .prepare(
         `
       SELECT sessions.*, users.email FROM sessions JOIN users ON users.id = sessions.user_id
@@ -424,8 +434,12 @@ export function createApp(db, options = {}) {
     const message = `data: ${Date.now()}\n\n`;
     for (const stream of updateStreams) stream.write(message);
   };
-  app.get("/api/settings", (_req, res) => res.json({ data: getSettings(db) }));
-  app.get("/api/projects", (req, res) => {
+  app.get("/api/content-version", async (_req, res) => {
+    const row = await db.prepare("SELECT value FROM settings WHERE key = ?").get("contentRevision");
+    res.json({ data: row ? JSON.parse(row.value) : "0" });
+  });
+  app.get("/api/settings", async (_req, res) => res.json({ data: await getSettings(db) }));
+  app.get("/api/projects", async (req, res) => {
     const clauses = [];
     const values = [];
     if (categories.includes(req.query.category)) {
@@ -436,16 +450,16 @@ export function createApp(db, options = {}) {
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 100));
     const offset = Math.max(0, Number(req.query.offset) || 0);
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT * FROM projects ${where} ORDER BY sort_order, created_at DESC LIMIT ? OFFSET ?`,
       )
       .all(...values, limit, offset);
     res.json({ data: rows.map(projectJson) });
   });
-  app.get("/api/projects/:slug", (req, res) => {
+  app.get("/api/projects/:slug", async (req, res) => {
     const item = projectJson(
-      db.prepare("SELECT * FROM projects WHERE slug = ?").get(req.params.slug),
+      await db.prepare("SELECT * FROM projects WHERE slug = ?").get(req.params.slug),
     );
     item
       ? res.json({ data: item })
@@ -453,19 +467,19 @@ export function createApp(db, options = {}) {
           .status(404)
           .json({ error: { code: "NOT_FOUND", message: "Project not found" } });
   });
-  app.get("/api/posts", (req, res) => {
+  app.get("/api/posts", async (req, res) => {
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 100));
     const offset = Math.max(0, Number(req.query.offset) || 0);
-    const rows = db
+    const rows = await db
       .prepare(
         "SELECT * FROM posts WHERE published = 1 ORDER BY published_at DESC LIMIT ? OFFSET ?",
       )
       .all(limit, offset);
     res.json({ data: rows.map(postJson) });
   });
-  app.get("/api/posts/:slug", (req, res) => {
+  app.get("/api/posts/:slug", async (req, res) => {
     const item = postJson(
-      db
+      await db
         .prepare("SELECT * FROM posts WHERE slug = ? AND published = 1")
         .get(req.params.slug),
     );
@@ -475,7 +489,7 @@ export function createApp(db, options = {}) {
           .status(404)
           .json({ error: { code: "NOT_FOUND", message: "Post not found" } });
   });
-  app.post("/api/contact", contactLimiter, (req, res) => {
+  app.post("/api/contact", contactLimiter, async (req, res) => {
     if (req.body?.website)
       return res.status(201).json({ data: { received: true } });
     const name = cleanText(req.body?.name, 100);
@@ -494,7 +508,7 @@ export function createApp(db, options = {}) {
         .json({
           error: { code: "VALIDATION", message: "Check the form", fields },
         });
-    db.prepare(
+    await db.prepare(
       "INSERT INTO messages (name, email, project_type, message, created_at) VALUES (?, ?, ?, ?, ?)",
     ).run(name, email, projectType, message, now());
     res.status(201).json({ data: { received: true } });
@@ -506,7 +520,7 @@ export function createApp(db, options = {}) {
     requireOrigin,
     async (req, res) => {
       const email = cleanText(req.body?.email, 200).toLowerCase();
-      const user = db.prepare("SELECT * FROM users WHERE email = ?").get(email);
+      const user = await db.prepare("SELECT * FROM users WHERE email = ?").get(email);
       const valid =
         user &&
         (await bcrypt.compare(
@@ -525,8 +539,8 @@ export function createApp(db, options = {}) {
       const token = crypto.randomBytes(32).toString("base64url");
       const csrfToken = crypto.randomBytes(24).toString("base64url");
       const expires = new Date(Date.now() + config.sessionDays * 86400000);
-      db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now());
-      db.prepare(
+      await db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now());
+      await db.prepare(
         "INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
       ).run(hash(token), user.id, csrfToken, expires.toISOString(), now());
       res.cookie("portfolio_session", token, {
@@ -549,8 +563,8 @@ export function createApp(db, options = {}) {
       },
     });
   });
-  app.post("/api/admin/logout", requireAdmin, requireCsrf, (req, res) => {
-    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(
+  app.post("/api/admin/logout", requireAdmin, requireCsrf, async (req, res) => {
+    await db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(
       req.session.token_hash,
     );
     res.clearCookie("portfolio_session", {
@@ -569,31 +583,33 @@ export function createApp(db, options = {}) {
       !["GET", "HEAD"].includes(req.method) &&
       /^\/(projects|posts|settings)(\/|$)/.test(req.path);
     if (changesPublicContent)
-      res.on("finish", () => {
-        if (res.statusCode < 400) publishUpdate();
+      res.on("finish", async () => {
+        if (res.statusCode < 400) {
+          await db.prepare(`INSERT INTO settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run("contentRevision", JSON.stringify(String(Date.now())));
+          publishUpdate();
+        }
       });
     next();
   });
-  admin.get("/dashboard", (_req, res) =>
+  admin.get("/dashboard", async (_req, res) =>
     res.json({
       data: {
-        projects: db.prepare("SELECT COUNT(*) count FROM projects").get().count,
-        posts: db.prepare("SELECT COUNT(*) count FROM posts").get().count,
-        unreadMessages: db
-          .prepare("SELECT COUNT(*) count FROM messages WHERE is_read = 0")
-          .get().count,
+        projects: (await db.prepare("SELECT COUNT(*) count FROM projects").get()).count,
+        posts: (await db.prepare("SELECT COUNT(*) count FROM posts").get()).count,
+        unreadMessages: (await db.prepare("SELECT COUNT(*) count FROM messages WHERE is_read = 0").get()).count,
       },
     }),
   );
-  admin.get("/projects", (_req, res) =>
+  admin.get("/projects", async (_req, res) =>
     res.json({
-      data: db
+      data: (await db
         .prepare("SELECT * FROM projects ORDER BY sort_order, created_at DESC")
-        .all()
+        .all())
         .map(projectJson),
     }),
   );
-  admin.post("/projects", requireCsrf, (req, res) => {
+  admin.post("/projects", requireCsrf, async (req, res) => {
     const { errors, value } = validateProject(req.body || {});
     if (Object.keys(errors).length)
       return res
@@ -606,8 +622,8 @@ export function createApp(db, options = {}) {
           },
         });
     const stamp = now();
-    const slug = uniqueSlug(db, "projects", value.title);
-    const result = db
+    const slug = await uniqueSlug(db, "projects", value.title);
+    const result = await db
       .prepare(
         `INSERT INTO projects
       (title, slug, category, youtube_id, custom_thumbnail, description, tools, credits, featured, sort_order, created_at, updated_at)
@@ -631,14 +647,14 @@ export function createApp(db, options = {}) {
       .status(201)
       .json({
         data: projectJson(
-          db
+          await db
             .prepare("SELECT * FROM projects WHERE id = ?")
             .get(result.lastInsertRowid),
         ),
       });
   });
-  admin.put("/projects/:id", requireCsrf, (req, res) => {
-    if (!db.prepare("SELECT id FROM projects WHERE id = ?").get(req.params.id))
+  admin.put("/projects/:id", requireCsrf, async (req, res) => {
+    if (!(await db.prepare("SELECT id FROM projects WHERE id = ?").get(req.params.id)))
       return res
         .status(404)
         .json({ error: { code: "NOT_FOUND", message: "Project not found" } });
@@ -653,8 +669,8 @@ export function createApp(db, options = {}) {
             fields: errors,
           },
         });
-    const slug = uniqueSlug(db, "projects", value.title, req.params.id);
-    db.prepare(
+    const slug = await uniqueSlug(db, "projects", value.title, req.params.id);
+    await db.prepare(
       `UPDATE projects SET title=?, slug=?, category=?, youtube_id=?, custom_thumbnail=?, description=?, tools=?, credits=?, featured=?, sort_order=?, updated_at=? WHERE id=?`,
     ).run(
       value.title,
@@ -672,12 +688,12 @@ export function createApp(db, options = {}) {
     );
     res.json({
       data: projectJson(
-        db.prepare("SELECT * FROM projects WHERE id = ?").get(req.params.id),
+        await db.prepare("SELECT * FROM projects WHERE id = ?").get(req.params.id),
       ),
     });
   });
-  admin.delete("/projects/:id", requireCsrf, (req, res) => {
-    const result = db
+  admin.delete("/projects/:id", requireCsrf, async (req, res) => {
+    const result = await db
       .prepare("DELETE FROM projects WHERE id = ?")
       .run(req.params.id);
     result.changes
@@ -687,15 +703,15 @@ export function createApp(db, options = {}) {
           .json({ error: { code: "NOT_FOUND", message: "Project not found" } });
   });
 
-  admin.get("/posts", (_req, res) =>
+  admin.get("/posts", async (_req, res) =>
     res.json({
-      data: db
+      data: (await db
         .prepare("SELECT * FROM posts ORDER BY created_at DESC")
-        .all()
+        .all())
         .map(postJson),
     }),
   );
-  admin.post("/posts", requireCsrf, (req, res) => {
+  admin.post("/posts", requireCsrf, async (req, res) => {
     const { errors, value } = validatePost(req.body || {});
     if (Object.keys(errors).length)
       return res
@@ -708,13 +724,13 @@ export function createApp(db, options = {}) {
           },
         });
     const stamp = now();
-    const result = db
+    const result = await db
       .prepare(
         `INSERT INTO posts (title, slug, cover_image, body, published, published_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         value.title,
-        uniqueSlug(db, "posts", value.title),
+        await uniqueSlug(db, "posts", value.title),
         value.coverImage || null,
         value.body,
         value.published,
@@ -726,14 +742,14 @@ export function createApp(db, options = {}) {
       .status(201)
       .json({
         data: postJson(
-          db
+          await db
             .prepare("SELECT * FROM posts WHERE id = ?")
             .get(result.lastInsertRowid),
         ),
       });
   });
-  admin.put("/posts/:id", requireCsrf, (req, res) => {
-    const existing = db
+  admin.put("/posts/:id", requireCsrf, async (req, res) => {
+    const existing = await db
       .prepare("SELECT * FROM posts WHERE id = ?")
       .get(req.params.id);
     if (!existing)
@@ -752,11 +768,11 @@ export function createApp(db, options = {}) {
           },
         });
     const publishedAt = value.published ? existing.published_at || now() : null;
-    db.prepare(
+    await db.prepare(
       "UPDATE posts SET title=?, slug=?, cover_image=?, body=?, published=?, published_at=?, updated_at=? WHERE id=?",
     ).run(
       value.title,
-      uniqueSlug(db, "posts", value.title, req.params.id),
+      await uniqueSlug(db, "posts", value.title, req.params.id),
       value.coverImage || null,
       value.body,
       value.published,
@@ -766,12 +782,12 @@ export function createApp(db, options = {}) {
     );
     res.json({
       data: postJson(
-        db.prepare("SELECT * FROM posts WHERE id = ?").get(req.params.id),
+        await db.prepare("SELECT * FROM posts WHERE id = ?").get(req.params.id),
       ),
     });
   });
-  admin.delete("/posts/:id", requireCsrf, (req, res) => {
-    const result = db
+  admin.delete("/posts/:id", requireCsrf, async (req, res) => {
+    const result = await db
       .prepare("DELETE FROM posts WHERE id = ?")
       .run(req.params.id);
     result.changes
@@ -781,8 +797,8 @@ export function createApp(db, options = {}) {
           .json({ error: { code: "NOT_FOUND", message: "Post not found" } });
   });
 
-  admin.get("/settings", (_req, res) => res.json({ data: getSettings(db) }));
-  admin.put("/settings", requireCsrf, (req, res) => {
+  admin.get("/settings", async (_req, res) => res.json({ data: await getSettings(db) }));
+  admin.put("/settings", requireCsrf, async (req, res) => {
     const errors = validateSettings(req.body || {});
     if (Object.keys(errors).length)
       return res
@@ -795,19 +811,19 @@ export function createApp(db, options = {}) {
           },
         });
     res.json({
-      data: saveSettings(db, sanitizeSettings(req.body || {}, getSettings(db))),
+      data: await saveSettings(db, sanitizeSettings(req.body || {}, await getSettings(db))),
     });
   });
-  admin.get("/messages", (_req, res) =>
+  admin.get("/messages", async (_req, res) =>
     res.json({
-      data: db
+      data: (await db
         .prepare("SELECT * FROM messages ORDER BY created_at DESC")
-        .all()
+        .all())
         .map(messageJson),
     }),
   );
-  admin.patch("/messages/:id", requireCsrf, (req, res) => {
-    const result = db
+  admin.patch("/messages/:id", requireCsrf, async (req, res) => {
+    const result = await db
       .prepare("UPDATE messages SET is_read = ? WHERE id = ?")
       .run(req.body?.isRead ? 1 : 0, req.params.id);
     if (!result.changes)
@@ -816,12 +832,12 @@ export function createApp(db, options = {}) {
         .json({ error: { code: "NOT_FOUND", message: "Message not found" } });
     res.json({
       data: messageJson(
-        db.prepare("SELECT * FROM messages WHERE id = ?").get(req.params.id),
+        await db.prepare("SELECT * FROM messages WHERE id = ?").get(req.params.id),
       ),
     });
   });
-  admin.delete("/messages/:id", requireCsrf, (req, res) => {
-    const result = db
+  admin.delete("/messages/:id", requireCsrf, async (req, res) => {
+    const result = await db
       .prepare("DELETE FROM messages WHERE id = ?")
       .run(req.params.id);
     result.changes
@@ -890,8 +906,7 @@ export function createApp(db, options = {}) {
             });
         }
         const filename = `${crypto.randomUUID()}.webp`;
-        const destination = path.join(config.uploadDir, filename);
-        const info = await image
+        const output = image
           .rotate()
           .resize({
             width: 2400,
@@ -899,8 +914,15 @@ export function createApp(db, options = {}) {
             fit: "inside",
             withoutEnlargement: true,
           })
-          .webp({ quality: 86 })
-          .toFile(destination);
+          .webp({ quality: 86 });
+        let info;
+        if (options.blobStore) {
+          const result = await output.toBuffer({ resolveWithObject: true });
+          info = result.info;
+          await options.blobStore.set(filename, result.data, { metadata: { contentType: "image/webp" } });
+        } else {
+          info = await output.toFile(path.join(config.uploadDir, filename));
+        }
         res
           .status(201)
           .json({

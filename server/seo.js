@@ -1,4 +1,4 @@
-import { getSettings } from './db.js'
+import { getSettings } from './settings-db.js'
 import { youtubeThumbnail } from './youtube.js'
 
 const escapeHtml = (value = '') => String(value).replace(/[&<>"']/g, (character) => ({
@@ -7,8 +7,8 @@ const escapeHtml = (value = '') => String(value).replace(/[&<>"']/g, (character)
 const summary = (value = '') => String(value).replace(/\s+/g, ' ').trim().slice(0, 160)
 const decodeSlug = (value) => { try { return decodeURIComponent(value) } catch { return '' } }
 
-export function pageMeta(db, pathname, baseUrl) {
-  const settings = getSettings(db)
+export async function pageMeta(db, pathname, baseUrl) {
+  const settings = await getSettings(db)
   const fallback = {
     title: settings.siteName,
     description: summary(settings.heroSubtitle),
@@ -23,13 +23,13 @@ export function pageMeta(db, pathname, baseUrl) {
 
   const projectMatch = pathname.match(/^\/portfolio\/([^/]+)$/)
   if (projectMatch) {
-    const project = db.prepare('SELECT * FROM projects WHERE slug = ?').get(decodeSlug(projectMatch[1]))
+    const project = await db.prepare('SELECT * FROM projects WHERE slug = ?').get(decodeSlug(projectMatch[1]))
     if (!project) return notFound(fallback)
     return { ...fallback, title: `${project.title} — ${settings.siteName}`, description: summary(project.description), image: absolute(project.custom_thumbnail || youtubeThumbnail(project.youtube_id), baseUrl), type: 'video.other' }
   }
   const postMatch = pathname.match(/^\/blog\/([^/]+)$/)
   if (postMatch) {
-    const post = db.prepare('SELECT * FROM posts WHERE slug = ? AND published = 1').get(decodeSlug(postMatch[1]))
+    const post = await db.prepare('SELECT * FROM posts WHERE slug = ? AND published = 1').get(decodeSlug(postMatch[1]))
     if (!post) return notFound(fallback)
     return { ...fallback, title: `${post.title} — ${settings.siteName}`, description: summary(post.body), image: absolute(post.cover_image || settings.logo || '', baseUrl), type: 'article' }
   }
@@ -63,10 +63,10 @@ export function injectMeta(template, meta, pathname, baseUrl) {
     .replace('<!--app-meta-->', tags)
 }
 
-export function sitemapXml(db, baseUrl) {
+export async function sitemapXml(db, baseUrl) {
   const fixed = ['/', '/about', '/portfolio', '/blog', '/contact'].map((pathname) => ({ pathname }))
-  const projects = db.prepare('SELECT slug, updated_at lastmod FROM projects ORDER BY updated_at DESC').all().map((item) => ({ pathname: `/portfolio/${item.slug}`, lastmod: item.lastmod }))
-  const posts = db.prepare('SELECT slug, updated_at lastmod FROM posts WHERE published = 1 ORDER BY updated_at DESC').all().map((item) => ({ pathname: `/blog/${item.slug}`, lastmod: item.lastmod }))
+  const projects = (await db.prepare('SELECT slug, updated_at lastmod FROM projects ORDER BY updated_at DESC').all()).map((item) => ({ pathname: `/portfolio/${item.slug}`, lastmod: item.lastmod }))
+  const posts = (await db.prepare('SELECT slug, updated_at lastmod FROM posts WHERE published = 1 ORDER BY updated_at DESC').all()).map((item) => ({ pathname: `/blog/${item.slug}`, lastmod: item.lastmod }))
   const urls = [...fixed, ...projects, ...posts].map(({ pathname, lastmod }) => `  <url><loc>${escapeHtml(`${baseUrl}${pathname === '/' ? '' : pathname}`)}</loc>${lastmod ? `<lastmod>${escapeHtml(lastmod.slice(0, 10))}</lastmod>` : ''}</url>`).join('\n')
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`
 }

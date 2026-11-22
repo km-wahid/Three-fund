@@ -141,6 +141,40 @@ test("accepts real images, normalizes to webp, and rejects video", async () => {
     .expect(415);
 });
 
+test("stores and serves production uploads through blob storage", async () => {
+  const entries = new Map();
+  const blobStore = {
+    async set(key, value) { entries.set(key, Buffer.from(value)); },
+    async get(key) {
+      const value = entries.get(key);
+      return value && value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+    },
+  };
+  const blobApp = createApp(db, {
+    blobStore,
+    origins: [origin],
+    disableRateLimit: true,
+    production: false,
+  });
+  const blobAgent = request.agent(blobApp);
+  const login = await blobAgent
+    .post("/api/admin/login")
+    .set("Origin", origin)
+    .send({ email: "admin@example.com", password: "a-strong-password" })
+    .expect(200);
+  const image = await sharp({
+    create: { width: 12, height: 12, channels: 3, background: "#830000" },
+  }).png().toBuffer();
+  const uploaded = await blobAgent
+    .post("/api/admin/upload")
+    .set("Origin", origin)
+    .set("X-CSRF-Token", login.body.data.csrfToken)
+    .attach("image", image, { filename: "frame.png", contentType: "image/png" })
+    .expect(201);
+  assert.equal(entries.size, 1);
+  await request(blobApp).get(uploaded.body.data.url).expect("Content-Type", /image\/webp/).expect(200);
+});
+
 test("persists services and stats settings", async () => {
   const response = await agent
     .put("/api/admin/settings")
