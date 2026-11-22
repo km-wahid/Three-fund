@@ -337,7 +337,8 @@ export function createApp(db, options = {}) {
   const allowedOrigin = (req) => {
     const origin = req.get("origin");
     if (!origin) return false;
-    return config.origins.includes(origin);
+    const requestOrigin = `${req.protocol}://${req.get("host")}`;
+    return origin === requestOrigin || config.origins.includes(origin.replace(/\/$/, ""));
   };
   const requireOrigin = (req, res, next) =>
     allowedOrigin(req)

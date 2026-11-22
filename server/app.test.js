@@ -54,6 +54,16 @@ test("login requires an approved origin and hides auth details", async () => {
   assert.equal(response.body.error.code, "INVALID_LOGIN");
 });
 
+test("login accepts the deployed site's own origin", async () => {
+  const response = await request(app)
+    .post("/api/admin/login")
+    .set("Host", "portfolio.example")
+    .set("Origin", "http://portfolio.example")
+    .send({ email: "admin@example.com", password: "a-strong-password" })
+    .expect(200);
+  assert.equal(response.body.data.authenticated, true);
+});
+
 test("admin mutations require a CSRF token", async () => {
   await agent
     .post("/api/admin/projects")
