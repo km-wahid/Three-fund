@@ -45,7 +45,7 @@ ADMIN_EMAIL=you@example.com
 ADMIN_PASSWORD=use-a-unique-password-with-12-or-more-characters
 ```
 
-Mark `ADMIN_PASSWORD` as a secret. Netlify automatically provisions the Postgres database from `netlify/database/migrations`, while the server creates the initial settings and administrator. Uploaded images are stored in the site-wide `portfolio-uploads` Blob store and survive new deploys.
+Mark `ADMIN_PASSWORD` as a secret. Netlify automatically provisions the Postgres database from `netlify/database/migrations`, including starter portfolio and blog content, while the server creates the initial settings and administrator. Uploaded images are stored in the site-wide `portfolio-uploads` Blob store and survive new deploys.
 
 After setting the variables, trigger **Deploys → Trigger deploy → Clear cache and deploy site**. Open `/studio-admin/login` on the published URL and sign in with `ADMIN_EMAIL` and `ADMIN_PASSWORD`.
 
