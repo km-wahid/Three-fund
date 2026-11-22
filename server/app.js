@@ -1,0 +1,954 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import express from "express";
+import rateLimit from "express-rate-limit";
+import multer from "multer";
+import sharp from "sharp";
+import bcrypt from "bcrypt";
+import { categories, defaultSettings, fonts } from "./defaults.js";
+import { config as defaultConfig } from "./config.js";
+import { getSettings, saveSettings } from "./db.js";
+import { extractYouTubeId, youtubeThumbnail } from "./youtube.js";
+import { sitemapXml } from "./seo.js";
+
+const now = () => new Date().toISOString();
+const bool = (value) => Boolean(Number(value));
+const hash = (value) => crypto.createHash("sha256").update(value).digest("hex");
+const cleanText = (value, max = 5000) =>
+  typeof value === "string" ? value.trim().slice(0, max) : "";
+const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const colorPattern = /^#[0-9a-f]{6}$/i;
+const assetPattern = /^\/uploads\/[a-f0-9-]+\.webp$/i;
+const settingsAssetPattern = /^(?:\/uploads\/[a-f0-9-]+\.webp|\/cinema-camera-hero\.png)$/i;
+const safeHttpUrl = (value) => {
+  try {
+    return ["http:", "https:"].includes(new URL(value).protocol);
+  } catch {
+    return false;
+  }
+};
+
+function slugify(value) {
+  return (
+    cleanText(value, 100)
+      .toLowerCase()
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/(^-|-$)/g, "") || "item"
+  );
+}
+
+function uniqueSlug(db, table, title, excludeId) {
+  const base = slugify(title);
+  let slug = base;
+  let index = 2;
+  const query = db.prepare(`SELECT id FROM ${table} WHERE slug = ?`);
+  while (true) {
+    const found = query.get(slug);
+    if (!found || found.id === Number(excludeId)) return slug;
+    slug = `${base}-${index++}`;
+  }
+}
+
+function parseCookies(header = "") {
+  return Object.fromEntries(
+    header
+      .split(";")
+      .map((part) => part.trim().split("="))
+      .filter(([key, value]) => key && value)
+      .map(([key, value]) => [key, decodeURIComponent(value)]),
+  );
+}
+
+function projectJson(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    title: row.title,
+    slug: row.slug,
+    category: row.category,
+    youtubeId: row.youtube_id,
+    customThumbnail: row.custom_thumbnail || "",
+    thumbnailUrl: row.custom_thumbnail || youtubeThumbnail(row.youtube_id),
+    description: row.description,
+    tools: JSON.parse(row.tools || "[]"),
+    credits: row.credits,
+    featured: bool(row.featured),
+    sortOrder: row.sort_order,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function postJson(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    title: row.title,
+    slug: row.slug,
+    coverImage: row.cover_image || "",
+    body: row.body,
+    published: bool(row.published),
+    publishedAt: row.published_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function messageJson(row) {
+  return {
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    projectType: row.project_type,
+    message: row.message,
+    isRead: bool(row.is_read),
+    createdAt: row.created_at,
+  };
+}
+
+function validateProject(input) {
+  const errors = {};
+  const title = cleanText(input.title, 120);
+  const category = cleanText(input.category, 40);
+  let youtubeId = "";
+  if (!title) errors.title = "Title is required";
+  if (!categories.includes(category))
+    errors.category = "Choose a valid category";
+  try {
+    youtubeId = extractYouTubeId(input.youtubeUrl);
+  } catch (error) {
+    errors.youtubeUrl = error.message;
+  }
+  const tools = Array.isArray(input.tools)
+    ? input.tools
+        .map((tool) => cleanText(tool, 60))
+        .filter(Boolean)
+        .slice(0, 20)
+    : cleanText(input.tools, 500)
+        .split(",")
+        .map((tool) => tool.trim())
+        .filter(Boolean)
+        .slice(0, 20);
+  const customThumbnail = cleanText(input.customThumbnail, 300);
+  if (customThumbnail && !assetPattern.test(customThumbnail))
+    errors.customThumbnail = "Upload the thumbnail through Studio Admin";
+  return {
+    errors,
+    value: {
+      title,
+      category,
+      youtubeId,
+      customThumbnail,
+      description: cleanText(input.description, 10000),
+      tools,
+      credits: cleanText(input.credits, 3000),
+      featured: input.featured ? 1 : 0,
+      sortOrder: Number.isFinite(Number(input.sortOrder))
+        ? Math.trunc(Number(input.sortOrder))
+        : 0,
+    },
+  };
+}
+
+function validatePost(input) {
+  const errors = {};
+  const value = {
+    title: cleanText(input.title, 160),
+    coverImage: cleanText(input.coverImage, 300),
+    body: cleanText(input.body, 50000),
+    published: input.published ? 1 : 0,
+  };
+  if (!value.title) errors.title = "Title is required";
+  if (!value.body) errors.body = "Body is required";
+  if (value.coverImage && !assetPattern.test(value.coverImage))
+    errors.coverImage = "Upload the cover image through Studio Admin";
+  return { errors, value };
+}
+
+function validateSettings(input) {
+  const errors = {};
+  if (
+    "contactEmail" in input &&
+    !emailPattern.test(cleanText(input.contactEmail, 200))
+  )
+    errors.contactEmail = "Enter a valid contact email";
+  for (const key of ["accentColor", "backgroundColor", "textColor"])
+    if (key in input && !colorPattern.test(input[key]))
+      errors[key] = "Choose a valid six-digit color";
+  if ("font" in input && !fonts.includes(input.font))
+    errors.font = "Choose an available font";
+  if (
+    "backgroundMode" in input &&
+    !["solid", "gradient", "spotlight", "grid", "collage"].includes(input.backgroundMode)
+  )
+    errors.backgroundMode = "Choose an available background mode";
+  for (const key of ["logo", "favicon", "aboutPhoto", "heroImage"])
+    if (input[key] && !(key === "heroImage" ? settingsAssetPattern : assetPattern).test(input[key]))
+      errors[key] = "Upload this image through Studio Admin";
+  if (
+    Array.isArray(input.collageImages) &&
+    input.collageImages.some((value) => !assetPattern.test(value))
+  )
+    errors.collageImages = "Collage images must be Studio uploads";
+  if (input.socialLinks && typeof input.socialLinks === "object") {
+    for (const key of ["facebook", "instagram", "linkedin", "youtube"])
+      if (input.socialLinks[key] && !safeHttpUrl(input.socialLinks[key]))
+        errors[`socialLinks.${key}`] = "Use an http or https URL";
+  }
+  if (input.backgroundVideoUrl && !safeHttpUrl(input.backgroundVideoUrl))
+    errors.backgroundVideoUrl = "Use an http or https video URL";
+  return errors;
+}
+
+function sanitizeSettings(input, current) {
+  const value = { ...current };
+  const textFields = [
+    "siteName",
+    "logo",
+    "favicon",
+    "heroHeadline",
+    "heroSubtitle",
+    "heroImage",
+    "backgroundVideoUrl",
+    "primaryButtonLabel",
+    "secondaryButtonLabel",
+    "homeServicesTitle",
+    "homeServicesIntro",
+    "aboutPageTitle",
+    "aboutPageIntro",
+    "aboutStoryTitle",
+    "aboutFinaleTitle",
+    "aboutFinaleText",
+    "portfolioTitle",
+    "blogTitle",
+    "contactHeadline",
+    "contactIntro",
+    "footerKicker",
+    "footerHeadline",
+    "contactEmail",
+    "aboutText",
+    "aboutPhoto",
+  ];
+  for (const key of textFields)
+    if (key in input)
+      value[key] = cleanText(input[key], key === "aboutText" ? 20000 : 500);
+  for (const key of ["accentColor", "backgroundColor", "textColor"]) {
+    if (key in input && colorPattern.test(input[key])) value[key] = input[key];
+  }
+  if (fonts.includes(input.font)) value.font = input.font;
+  if (["solid", "gradient", "spotlight", "grid", "collage"].includes(input.backgroundMode))
+    value.backgroundMode = input.backgroundMode;
+  if ("animationsEnabled" in input)
+    value.animationsEnabled = Boolean(input.animationsEnabled);
+  if (Array.isArray(input.collageImages))
+    value.collageImages = input.collageImages
+      .map((item) => cleanText(item, 300))
+      .filter(Boolean)
+      .slice(0, 12);
+  if (Array.isArray(input.contactProjectTypes))
+    value.contactProjectTypes = input.contactProjectTypes
+      .map((item) => cleanText(item, 100))
+      .filter(Boolean)
+      .slice(0, 20);
+  if (input.socialLinks && typeof input.socialLinks === "object") {
+    value.socialLinks = Object.fromEntries(
+      ["facebook", "instagram", "linkedin", "youtube"].map((key) => [
+        key,
+        cleanText(input.socialLinks[key], 300),
+      ]),
+    );
+  }
+  if (Array.isArray(input.services))
+    value.services = input.services
+      .slice(0, 12)
+      .map((item) => ({
+        title: cleanText(item?.title, 100),
+        description: cleanText(item?.description, 500),
+      }))
+      .filter((item) => item.title);
+  if (Array.isArray(input.stats))
+    value.stats = input.stats
+      .slice(0, 12)
+      .map((item) => ({
+        label: cleanText(item?.label, 100),
+        value: Math.max(
+          0,
+          Math.min(999999, Math.trunc(Number(item?.value) || 0)),
+        ),
+        suffix: cleanText(item?.suffix, 4),
+      }))
+      .filter((item) => item.label);
+  return value;
+}
+
+export function createApp(db, options = {}) {
+  const config = { ...defaultConfig, ...options };
+  fs.mkdirSync(config.uploadDir, { recursive: true });
+  const app = express();
+  if (config.trustProxy) app.set("trust proxy", 1);
+  app.disable("x-powered-by");
+  app.use((_req, res, next) => {
+    res.set({
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "strict-origin-when-cross-origin",
+      "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+      "Cross-Origin-Opener-Policy": "same-origin",
+    });
+    next();
+  });
+  app.use(express.json({ limit: "1mb" }));
+  app.use(
+    "/uploads",
+    express.static(config.uploadDir, {
+      fallthrough: false,
+      maxAge: config.production ? "1y" : 0,
+    }),
+  );
+  app.use("/studio-admin", (_req, res, next) => {
+    res.set("X-Robots-Tag", "noindex, nofollow");
+    next();
+  });
+  const publicBase = (req) =>
+    config.publicUrl || `${req.protocol}://${req.get("host")}`;
+  app.get("/robots.txt", (req, res) =>
+    res
+      .type("text/plain")
+      .send(
+        `User-agent: *\nDisallow: /studio-admin\nSitemap: ${publicBase(req)}/sitemap.xml\n`,
+      ),
+  );
+  app.get("/sitemap.xml", (req, res) =>
+    res.type("application/xml").send(sitemapXml(db, publicBase(req))),
+  );
+
+  const allowedOrigin = (req) => {
+    const origin = req.get("origin");
+    if (!origin) return false;
+    return config.origins.includes(origin);
+  };
+  const requireOrigin = (req, res, next) =>
+    allowedOrigin(req)
+      ? next()
+      : res
+          .status(403)
+          .json({
+            error: {
+              code: "BAD_ORIGIN",
+              message: "Request origin is not allowed",
+            },
+          });
+
+  const loginLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    skip: () => Boolean(options.disableRateLimit),
+  });
+  const contactLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 5,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    skip: () => Boolean(options.disableRateLimit),
+  });
+
+  function readSession(req, _res, next) {
+    const token = parseCookies(req.headers.cookie).portfolio_session;
+    if (!token) return next();
+    const session = db
+      .prepare(
+        `
+      SELECT sessions.*, users.email FROM sessions JOIN users ON users.id = sessions.user_id
+      WHERE token_hash = ? AND expires_at > ?
+    `,
+      )
+      .get(hash(token), now());
+    if (session) req.session = session;
+    next();
+  }
+  app.use(readSession);
+  app.use("/api/admin", (_req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    next();
+  });
+
+  const requireAdmin = (req, res, next) =>
+    req.session
+      ? next()
+      : res
+          .status(401)
+          .json({
+            error: { code: "UNAUTHORIZED", message: "Sign in required" },
+          });
+  const requireCsrf = (req, res, next) => {
+    if (
+      !allowedOrigin(req) ||
+      !req.session ||
+      req.get("x-csrf-token") !== req.session.csrf_token
+    ) {
+      return res
+        .status(403)
+        .json({
+          error: {
+            code: "CSRF",
+            message: "Security token is missing or invalid",
+          },
+        });
+    }
+    next();
+  };
+
+  app.get("/api/health", (_req, res) => res.json({ data: { ok: true } }));
+  const updateStreams = new Set();
+  app.get("/api/updates", (req, res) => {
+    res.set({
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-store",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.flushHeaders();
+    res.write("event: ready\ndata: connected\n\n");
+    updateStreams.add(res);
+    const heartbeat = setInterval(() => res.write(": keep-alive\n\n"), 25000);
+    req.on("close", () => {
+      clearInterval(heartbeat);
+      updateStreams.delete(res);
+    });
+  });
+  const publishUpdate = () => {
+    const message = `data: ${Date.now()}\n\n`;
+    for (const stream of updateStreams) stream.write(message);
+  };
+  app.get("/api/settings", (_req, res) => res.json({ data: getSettings(db) }));
+  app.get("/api/projects", (req, res) => {
+    const clauses = [];
+    const values = [];
+    if (categories.includes(req.query.category)) {
+      clauses.push("category = ?");
+      values.push(req.query.category);
+    }
+    if (req.query.featured === "true") clauses.push("featured = 1");
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 100));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = db
+      .prepare(
+        `SELECT * FROM projects ${where} ORDER BY sort_order, created_at DESC LIMIT ? OFFSET ?`,
+      )
+      .all(...values, limit, offset);
+    res.json({ data: rows.map(projectJson) });
+  });
+  app.get("/api/projects/:slug", (req, res) => {
+    const item = projectJson(
+      db.prepare("SELECT * FROM projects WHERE slug = ?").get(req.params.slug),
+    );
+    item
+      ? res.json({ data: item })
+      : res
+          .status(404)
+          .json({ error: { code: "NOT_FOUND", message: "Project not found" } });
+  });
+  app.get("/api/posts", (req, res) => {
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 100));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    const rows = db
+      .prepare(
+        "SELECT * FROM posts WHERE published = 1 ORDER BY published_at DESC LIMIT ? OFFSET ?",
+      )
+      .all(limit, offset);
+    res.json({ data: rows.map(postJson) });
+  });
+  app.get("/api/posts/:slug", (req, res) => {
+    const item = postJson(
+      db
+        .prepare("SELECT * FROM posts WHERE slug = ? AND published = 1")
+        .get(req.params.slug),
+    );
+    item
+      ? res.json({ data: item })
+      : res
+          .status(404)
+          .json({ error: { code: "NOT_FOUND", message: "Post not found" } });
+  });
+  app.post("/api/contact", contactLimiter, (req, res) => {
+    if (req.body?.website)
+      return res.status(201).json({ data: { received: true } });
+    const name = cleanText(req.body?.name, 100);
+    const email = cleanText(req.body?.email, 200).toLowerCase();
+    const projectType = cleanText(req.body?.projectType, 100);
+    const message = cleanText(req.body?.message, 5000);
+    const fields = {};
+    if (!name) fields.name = "Name is required";
+    if (!emailPattern.test(email)) fields.email = "Enter a valid email";
+    if (!projectType) fields.projectType = "Project type is required";
+    if (message.length < 10)
+      fields.message = "Message must be at least 10 characters";
+    if (Object.keys(fields).length)
+      return res
+        .status(422)
+        .json({
+          error: { code: "VALIDATION", message: "Check the form", fields },
+        });
+    db.prepare(
+      "INSERT INTO messages (name, email, project_type, message, created_at) VALUES (?, ?, ?, ?, ?)",
+    ).run(name, email, projectType, message, now());
+    res.status(201).json({ data: { received: true } });
+  });
+
+  app.post(
+    "/api/admin/login",
+    loginLimiter,
+    requireOrigin,
+    async (req, res) => {
+      const email = cleanText(req.body?.email, 200).toLowerCase();
+      const user = db.prepare("SELECT * FROM users WHERE email = ?").get(email);
+      const valid =
+        user &&
+        (await bcrypt.compare(
+          String(req.body?.password || ""),
+          user.password_hash,
+        ));
+      if (!valid)
+        return res
+          .status(401)
+          .json({
+            error: {
+              code: "INVALID_LOGIN",
+              message: "Email or password is incorrect",
+            },
+          });
+      const token = crypto.randomBytes(32).toString("base64url");
+      const csrfToken = crypto.randomBytes(24).toString("base64url");
+      const expires = new Date(Date.now() + config.sessionDays * 86400000);
+      db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now());
+      db.prepare(
+        "INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+      ).run(hash(token), user.id, csrfToken, expires.toISOString(), now());
+      res.cookie("portfolio_session", token, {
+        httpOnly: true,
+        sameSite: "strict",
+        secure: config.production,
+        path: "/",
+        expires,
+      });
+      res.json({ data: { authenticated: true, email: user.email, csrfToken } });
+    },
+  );
+  app.get("/api/admin/session", (req, res) => {
+    if (!req.session) return res.json({ data: { authenticated: false } });
+    res.json({
+      data: {
+        authenticated: true,
+        email: req.session.email,
+        csrfToken: req.session.csrf_token,
+      },
+    });
+  });
+  app.post("/api/admin/logout", requireAdmin, requireCsrf, (req, res) => {
+    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(
+      req.session.token_hash,
+    );
+    res.clearCookie("portfolio_session", {
+      httpOnly: true,
+      sameSite: "strict",
+      secure: config.production,
+      path: "/",
+    });
+    res.json({ data: { authenticated: false } });
+  });
+
+  const admin = express.Router();
+  admin.use(requireAdmin);
+  admin.use((req, res, next) => {
+    const changesPublicContent =
+      !["GET", "HEAD"].includes(req.method) &&
+      /^\/(projects|posts|settings)(\/|$)/.test(req.path);
+    if (changesPublicContent)
+      res.on("finish", () => {
+        if (res.statusCode < 400) publishUpdate();
+      });
+    next();
+  });
+  admin.get("/dashboard", (_req, res) =>
+    res.json({
+      data: {
+        projects: db.prepare("SELECT COUNT(*) count FROM projects").get().count,
+        posts: db.prepare("SELECT COUNT(*) count FROM posts").get().count,
+        unreadMessages: db
+          .prepare("SELECT COUNT(*) count FROM messages WHERE is_read = 0")
+          .get().count,
+      },
+    }),
+  );
+  admin.get("/projects", (_req, res) =>
+    res.json({
+      data: db
+        .prepare("SELECT * FROM projects ORDER BY sort_order, created_at DESC")
+        .all()
+        .map(projectJson),
+    }),
+  );
+  admin.post("/projects", requireCsrf, (req, res) => {
+    const { errors, value } = validateProject(req.body || {});
+    if (Object.keys(errors).length)
+      return res
+        .status(422)
+        .json({
+          error: {
+            code: "VALIDATION",
+            message: "Check the form",
+            fields: errors,
+          },
+        });
+    const stamp = now();
+    const slug = uniqueSlug(db, "projects", value.title);
+    const result = db
+      .prepare(
+        `INSERT INTO projects
+      (title, slug, category, youtube_id, custom_thumbnail, description, tools, credits, featured, sort_order, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        value.title,
+        slug,
+        value.category,
+        value.youtubeId,
+        value.customThumbnail || null,
+        value.description,
+        JSON.stringify(value.tools),
+        value.credits,
+        value.featured,
+        value.sortOrder,
+        stamp,
+        stamp,
+      );
+    res
+      .status(201)
+      .json({
+        data: projectJson(
+          db
+            .prepare("SELECT * FROM projects WHERE id = ?")
+            .get(result.lastInsertRowid),
+        ),
+      });
+  });
+  admin.put("/projects/:id", requireCsrf, (req, res) => {
+    if (!db.prepare("SELECT id FROM projects WHERE id = ?").get(req.params.id))
+      return res
+        .status(404)
+        .json({ error: { code: "NOT_FOUND", message: "Project not found" } });
+    const { errors, value } = validateProject(req.body || {});
+    if (Object.keys(errors).length)
+      return res
+        .status(422)
+        .json({
+          error: {
+            code: "VALIDATION",
+            message: "Check the form",
+            fields: errors,
+          },
+        });
+    const slug = uniqueSlug(db, "projects", value.title, req.params.id);
+    db.prepare(
+      `UPDATE projects SET title=?, slug=?, category=?, youtube_id=?, custom_thumbnail=?, description=?, tools=?, credits=?, featured=?, sort_order=?, updated_at=? WHERE id=?`,
+    ).run(
+      value.title,
+      slug,
+      value.category,
+      value.youtubeId,
+      value.customThumbnail || null,
+      value.description,
+      JSON.stringify(value.tools),
+      value.credits,
+      value.featured,
+      value.sortOrder,
+      now(),
+      req.params.id,
+    );
+    res.json({
+      data: projectJson(
+        db.prepare("SELECT * FROM projects WHERE id = ?").get(req.params.id),
+      ),
+    });
+  });
+  admin.delete("/projects/:id", requireCsrf, (req, res) => {
+    const result = db
+      .prepare("DELETE FROM projects WHERE id = ?")
+      .run(req.params.id);
+    result.changes
+      ? res.json({ data: { deleted: true } })
+      : res
+          .status(404)
+          .json({ error: { code: "NOT_FOUND", message: "Project not found" } });
+  });
+
+  admin.get("/posts", (_req, res) =>
+    res.json({
+      data: db
+        .prepare("SELECT * FROM posts ORDER BY created_at DESC")
+        .all()
+        .map(postJson),
+    }),
+  );
+  admin.post("/posts", requireCsrf, (req, res) => {
+    const { errors, value } = validatePost(req.body || {});
+    if (Object.keys(errors).length)
+      return res
+        .status(422)
+        .json({
+          error: {
+            code: "VALIDATION",
+            message: "Check the form",
+            fields: errors,
+          },
+        });
+    const stamp = now();
+    const result = db
+      .prepare(
+        `INSERT INTO posts (title, slug, cover_image, body, published, published_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        value.title,
+        uniqueSlug(db, "posts", value.title),
+        value.coverImage || null,
+        value.body,
+        value.published,
+        value.published ? stamp : null,
+        stamp,
+        stamp,
+      );
+    res
+      .status(201)
+      .json({
+        data: postJson(
+          db
+            .prepare("SELECT * FROM posts WHERE id = ?")
+            .get(result.lastInsertRowid),
+        ),
+      });
+  });
+  admin.put("/posts/:id", requireCsrf, (req, res) => {
+    const existing = db
+      .prepare("SELECT * FROM posts WHERE id = ?")
+      .get(req.params.id);
+    if (!existing)
+      return res
+        .status(404)
+        .json({ error: { code: "NOT_FOUND", message: "Post not found" } });
+    const { errors, value } = validatePost(req.body || {});
+    if (Object.keys(errors).length)
+      return res
+        .status(422)
+        .json({
+          error: {
+            code: "VALIDATION",
+            message: "Check the form",
+            fields: errors,
+          },
+        });
+    const publishedAt = value.published ? existing.published_at || now() : null;
+    db.prepare(
+      "UPDATE posts SET title=?, slug=?, cover_image=?, body=?, published=?, published_at=?, updated_at=? WHERE id=?",
+    ).run(
+      value.title,
+      uniqueSlug(db, "posts", value.title, req.params.id),
+      value.coverImage || null,
+      value.body,
+      value.published,
+      publishedAt,
+      now(),
+      req.params.id,
+    );
+    res.json({
+      data: postJson(
+        db.prepare("SELECT * FROM posts WHERE id = ?").get(req.params.id),
+      ),
+    });
+  });
+  admin.delete("/posts/:id", requireCsrf, (req, res) => {
+    const result = db
+      .prepare("DELETE FROM posts WHERE id = ?")
+      .run(req.params.id);
+    result.changes
+      ? res.json({ data: { deleted: true } })
+      : res
+          .status(404)
+          .json({ error: { code: "NOT_FOUND", message: "Post not found" } });
+  });
+
+  admin.get("/settings", (_req, res) => res.json({ data: getSettings(db) }));
+  admin.put("/settings", requireCsrf, (req, res) => {
+    const errors = validateSettings(req.body || {});
+    if (Object.keys(errors).length)
+      return res
+        .status(422)
+        .json({
+          error: {
+            code: "VALIDATION",
+            message: "Check the settings form",
+            fields: errors,
+          },
+        });
+    res.json({
+      data: saveSettings(db, sanitizeSettings(req.body || {}, getSettings(db))),
+    });
+  });
+  admin.get("/messages", (_req, res) =>
+    res.json({
+      data: db
+        .prepare("SELECT * FROM messages ORDER BY created_at DESC")
+        .all()
+        .map(messageJson),
+    }),
+  );
+  admin.patch("/messages/:id", requireCsrf, (req, res) => {
+    const result = db
+      .prepare("UPDATE messages SET is_read = ? WHERE id = ?")
+      .run(req.body?.isRead ? 1 : 0, req.params.id);
+    if (!result.changes)
+      return res
+        .status(404)
+        .json({ error: { code: "NOT_FOUND", message: "Message not found" } });
+    res.json({
+      data: messageJson(
+        db.prepare("SELECT * FROM messages WHERE id = ?").get(req.params.id),
+      ),
+    });
+  });
+  admin.delete("/messages/:id", requireCsrf, (req, res) => {
+    const result = db
+      .prepare("DELETE FROM messages WHERE id = ?")
+      .run(req.params.id);
+    result.changes
+      ? res.json({ data: { deleted: true } })
+      : res
+          .status(404)
+          .json({ error: { code: "NOT_FOUND", message: "Message not found" } });
+  });
+
+  const upload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+  });
+  admin.post(
+    "/upload",
+    requireCsrf,
+    upload.single("image"),
+    async (req, res, next) => {
+      try {
+        if (!req.file)
+          return res
+            .status(422)
+            .json({
+              error: { code: "VALIDATION", message: "Choose an image" },
+            });
+        const allowed = {
+          jpeg: "image/jpeg",
+          png: "image/png",
+          webp: "image/webp",
+        };
+        if (!Object.values(allowed).includes(req.file.mimetype)) {
+          return res
+            .status(415)
+            .json({
+              error: {
+                code: "UNSUPPORTED_MEDIA",
+                message: "Use a genuine JPEG, PNG, or WebP image",
+              },
+            });
+        }
+        const image = sharp(req.file.buffer, { failOn: "warning" });
+        let metadata;
+        try {
+          metadata = await image.metadata();
+        } catch {
+          return res
+            .status(415)
+            .json({
+              error: {
+                code: "UNSUPPORTED_MEDIA",
+                message: "Use a genuine JPEG, PNG, or WebP image",
+              },
+            });
+        }
+        if (
+          !allowed[metadata.format] ||
+          allowed[metadata.format] !== req.file.mimetype
+        ) {
+          return res
+            .status(415)
+            .json({
+              error: {
+                code: "UNSUPPORTED_MEDIA",
+                message: "Use a genuine JPEG, PNG, or WebP image",
+              },
+            });
+        }
+        const filename = `${crypto.randomUUID()}.webp`;
+        const destination = path.join(config.uploadDir, filename);
+        const info = await image
+          .rotate()
+          .resize({
+            width: 2400,
+            height: 2400,
+            fit: "inside",
+            withoutEnlargement: true,
+          })
+          .webp({ quality: 86 })
+          .toFile(destination);
+        res
+          .status(201)
+          .json({
+            data: {
+              url: `/uploads/${filename}`,
+              mimeType: "image/webp",
+              width: info.width,
+              height: info.height,
+              size: info.size,
+            },
+          });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+  app.use("/api/admin", admin);
+
+  app.use("/api", (_req, res) =>
+    res
+      .status(404)
+      .json({
+        error: { code: "NOT_FOUND", message: "API endpoint not found" },
+      }),
+  );
+
+  app.use((error, _req, res, _next) => {
+    if (error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE")
+      return res
+        .status(413)
+        .json({
+          error: {
+            code: "FILE_TOO_LARGE",
+            message: "Images must be 10 MB or smaller",
+          },
+        });
+    if (error instanceof multer.MulterError)
+      return res
+        .status(422)
+        .json({ error: { code: "UPLOAD_ERROR", message: error.message } });
+    console.error(error);
+    res
+      .status(500)
+      .json({
+        error: { code: "SERVER_ERROR", message: "Something went wrong" },
+      });
+  });
+  return app;
+}
+
+export { defaultSettings };
