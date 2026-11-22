@@ -382,7 +382,7 @@ export function createApp(db, options = {}) {
     next();
   }
   app.use(readSession);
-  app.use("/api/admin", (_req, res, next) => {
+  app.use("/api", (_req, res, next) => {
     res.set("Cache-Control", "no-store");
     next();
   });
@@ -434,6 +434,14 @@ export function createApp(db, options = {}) {
   const publishUpdate = () => {
     const message = `data: ${Date.now()}\n\n`;
     for (const stream of updateStreams) stream.write(message);
+  };
+  const markContentUpdated = async () => {
+    await db.prepare(`INSERT INTO settings (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(
+      "contentRevision",
+      JSON.stringify(crypto.randomUUID()),
+    );
+    publishUpdate();
   };
   app.get("/api/content-version", async (_req, res) => {
     const row = await db.prepare("SELECT value FROM settings WHERE key = ?").get("contentRevision");
@@ -579,20 +587,6 @@ export function createApp(db, options = {}) {
 
   const admin = express.Router();
   admin.use(requireAdmin);
-  admin.use((req, res, next) => {
-    const changesPublicContent =
-      !["GET", "HEAD"].includes(req.method) &&
-      /^\/(projects|posts|settings)(\/|$)/.test(req.path);
-    if (changesPublicContent)
-      res.on("finish", async () => {
-        if (res.statusCode < 400) {
-          await db.prepare(`INSERT INTO settings (key, value) VALUES (?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run("contentRevision", JSON.stringify(String(Date.now())));
-          publishUpdate();
-        }
-      });
-    next();
-  });
   admin.get("/dashboard", async (_req, res) =>
     res.json({
       data: {
@@ -644,15 +638,13 @@ export function createApp(db, options = {}) {
         stamp,
         stamp,
       );
-    res
-      .status(201)
-      .json({
-        data: projectJson(
-          await db
-            .prepare("SELECT * FROM projects WHERE id = ?")
-            .get(result.lastInsertRowid),
-        ),
-      });
+    const project = projectJson(
+      await db
+        .prepare("SELECT * FROM projects WHERE id = ?")
+        .get(result.lastInsertRowid),
+    );
+    await markContentUpdated();
+    res.status(201).json({ data: project });
   });
   admin.put("/projects/:id", requireCsrf, async (req, res) => {
     if (!(await db.prepare("SELECT id FROM projects WHERE id = ?").get(req.params.id)))
@@ -687,21 +679,22 @@ export function createApp(db, options = {}) {
       now(),
       req.params.id,
     );
-    res.json({
-      data: projectJson(
-        await db.prepare("SELECT * FROM projects WHERE id = ?").get(req.params.id),
-      ),
-    });
+    const project = projectJson(
+      await db.prepare("SELECT * FROM projects WHERE id = ?").get(req.params.id),
+    );
+    await markContentUpdated();
+    res.json({ data: project });
   });
   admin.delete("/projects/:id", requireCsrf, async (req, res) => {
     const result = await db
       .prepare("DELETE FROM projects WHERE id = ?")
       .run(req.params.id);
-    result.changes
-      ? res.json({ data: { deleted: true } })
-      : res
-          .status(404)
-          .json({ error: { code: "NOT_FOUND", message: "Project not found" } });
+    if (!result.changes)
+      return res
+        .status(404)
+        .json({ error: { code: "NOT_FOUND", message: "Project not found" } });
+    await markContentUpdated();
+    res.json({ data: { deleted: true } });
   });
 
   admin.get("/posts", async (_req, res) =>
@@ -739,15 +732,13 @@ export function createApp(db, options = {}) {
         stamp,
         stamp,
       );
-    res
-      .status(201)
-      .json({
-        data: postJson(
-          await db
-            .prepare("SELECT * FROM posts WHERE id = ?")
-            .get(result.lastInsertRowid),
-        ),
-      });
+    const post = postJson(
+      await db
+        .prepare("SELECT * FROM posts WHERE id = ?")
+        .get(result.lastInsertRowid),
+    );
+    await markContentUpdated();
+    res.status(201).json({ data: post });
   });
   admin.put("/posts/:id", requireCsrf, async (req, res) => {
     const existing = await db
@@ -781,21 +772,22 @@ export function createApp(db, options = {}) {
       now(),
       req.params.id,
     );
-    res.json({
-      data: postJson(
-        await db.prepare("SELECT * FROM posts WHERE id = ?").get(req.params.id),
-      ),
-    });
+    const post = postJson(
+      await db.prepare("SELECT * FROM posts WHERE id = ?").get(req.params.id),
+    );
+    await markContentUpdated();
+    res.json({ data: post });
   });
   admin.delete("/posts/:id", requireCsrf, async (req, res) => {
     const result = await db
       .prepare("DELETE FROM posts WHERE id = ?")
       .run(req.params.id);
-    result.changes
-      ? res.json({ data: { deleted: true } })
-      : res
-          .status(404)
-          .json({ error: { code: "NOT_FOUND", message: "Post not found" } });
+    if (!result.changes)
+      return res
+        .status(404)
+        .json({ error: { code: "NOT_FOUND", message: "Post not found" } });
+    await markContentUpdated();
+    res.json({ data: { deleted: true } });
   });
 
   admin.get("/settings", async (_req, res) => res.json({ data: await getSettings(db) }));
@@ -811,9 +803,12 @@ export function createApp(db, options = {}) {
             fields: errors,
           },
         });
-    res.json({
-      data: await saveSettings(db, sanitizeSettings(req.body || {}, await getSettings(db))),
-    });
+    const settings = await saveSettings(
+      db,
+      sanitizeSettings(req.body || {}, await getSettings(db)),
+    );
+    await markContentUpdated();
+    res.json({ data: settings });
   });
   admin.get("/messages", async (_req, res) =>
     res.json({

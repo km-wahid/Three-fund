@@ -23,8 +23,13 @@ export async function api(path, options = {}) {
   return payload.data
 }
 
-export function adminApi(path, csrfToken, options = {}) {
+export async function adminApi(path, csrfToken, options = {}) {
   const headers = new Headers(options.headers)
-  if (csrfToken && !['GET', 'HEAD'].includes(options.method || 'GET')) headers.set('X-CSRF-Token', csrfToken)
-  return api(`/api/admin${path}`, { ...options, headers })
+  const method = options.method || 'GET'
+  if (csrfToken && !['GET', 'HEAD'].includes(method)) headers.set('X-CSRF-Token', csrfToken)
+  const data = await api(`/api/admin${path}`, { ...options, headers })
+  if (!['GET', 'HEAD'].includes(method) && /^\/(projects|posts|settings)(\/|$)/.test(path)) {
+    localStorage.setItem('site-content-updated', String(Date.now()))
+  }
+  return data
 }

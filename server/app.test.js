@@ -266,6 +266,19 @@ test("notifies open public pages after an admin content update", async () => {
   }
 });
 
+test("commits a fresh public revision before an admin save completes", async () => {
+  const before = await request(app).get("/api/content-version").expect(200);
+  await agent
+    .put("/api/admin/settings")
+    .set("Origin", origin)
+    .set("X-CSRF-Token", csrf)
+    .send({ backgroundMode: "spotlight" })
+    .expect(200);
+  const after = await request(app).get("/api/content-version").expect(200);
+  assert.notEqual(after.body.data, before.body.data);
+  assert.match(after.headers["cache-control"], /no-store/);
+});
+
 test("rejects unsafe settings links and non-uploaded asset paths", async () => {
   const settings = await agent
     .put("/api/admin/settings")

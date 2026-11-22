@@ -20,22 +20,30 @@ const fallbackSettings = {
   services: [], stats: [],
 }
 
+function initialSettings() {
+  try { return JSON.parse(localStorage.getItem('site-settings-cache')) || fallbackSettings }
+  catch { return fallbackSettings }
+}
+
 export function SiteProvider({ children }) {
-  const [settings, setSettings] = useState(null)
+  const [settings, setSettings] = useState(initialSettings)
   const [error, setError] = useState('')
   useEffect(() => {
-    const load = () => api('/api/settings').then((data) => { setSettings(data); setError('') }).catch((reason) => { setError(reason.message); setSettings((current) => current || fallbackSettings) })
+    const load = () => api('/api/settings', { cache: 'no-store' }).then((data) => { setSettings(data); localStorage.setItem('site-settings-cache', JSON.stringify(data)); setError('') }).catch((reason) => setError(reason.message))
+    const refresh = () => { load(); window.dispatchEvent(new Event('site-content-updated')) }
     let version = ''
-    const poll = () => api('/api/content-version').then((next) => {
-      if (version && next !== version) { load(); window.dispatchEvent(new Event('site-content-updated')) }
+    const poll = () => api('/api/content-version', { cache: 'no-store' }).then((next) => {
+      if (version && next !== version) refresh()
       version = next
     }).catch(() => {})
     const updates = new EventSource('/api/updates')
-    updates.onmessage = () => { load(); window.dispatchEvent(new Event('site-content-updated')) }
+    updates.onmessage = refresh
+    const syncTab = (event) => { if (event.key === 'site-content-updated') refresh() }
     load(); poll()
-    const timer = window.setInterval(poll, 10000)
+    const timer = window.setInterval(poll, 4000)
     window.addEventListener('focus', load)
-    return () => { updates.close(); window.clearInterval(timer); window.removeEventListener('focus', load) }
+    window.addEventListener('storage', syncTab)
+    return () => { updates.close(); window.clearInterval(timer); window.removeEventListener('focus', load); window.removeEventListener('storage', syncTab) }
   }, [])
   useEffect(() => {
     const update = () => { document.documentElement.dataset.visibility = document.hidden ? 'hidden' : 'visible' }
