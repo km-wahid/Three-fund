@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api } from '../api'
 import { useSite } from '../SiteContext'
-import { PageState, ProjectCard, useMeta } from '../public'
+import { PageLoader, PageState, ProjectCard, useMeta } from '../public'
 
 const categories = [
   ['All', 'Highlighted works'],
@@ -28,7 +28,7 @@ export default function Portfolio() {
   return <section className="portfolio-archive">
     <header className="archive-head"><small>Portfolio</small><h1>{settings.portfolioTitle}</h1><span aria-hidden="true">☆</span><div className="filter-bar" role="group" aria-label="Filter projects">{categories.map(([value, label]) => <button key={value} className={selected === value ? 'active' : ''} aria-pressed={selected === value} onClick={() => choose(value)}>{label}</button>)}</div></header>
     <div className="portfolio-section">
-      {loading ? <PageState title="Loading work…" /> : error ? <PageState title="The work could not be loaded." text={error} /> : projects.length ? <div className="project-grid archive-grid">{projects.map((project, index) => <ProjectCard key={project.id} project={project} index={index} />)}</div> : <p className="public-empty">No projects in this category yet.</p>}
+      {loading ? <PageLoader /> : error ? <PageState title="The work could not be loaded." text={error} /> : projects.length ? <div className="project-grid archive-grid">{projects.map((project, index) => <ProjectCard key={project.id} project={project} index={index} />)}</div> : <p className="public-empty">No projects in this category yet.</p>}
     </div>
   </section>
 }

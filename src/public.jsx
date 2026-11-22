@@ -34,11 +34,11 @@ function setProperty(property, content) {
 }
 
 export function PublicLayout({ contentRevision = 0 }) {
-  const { settings, error } = useSite()
+  const { settings } = useSite()
   const [open, setOpen] = useState(false)
   const location = useLocation()
   useEffect(() => { setOpen(false); window.scrollTo({ top: 0, behavior: 'auto' }) }, [location.pathname])
-  if (!settings) return <PageState title={error || 'Preparing the edit…'} />
+  if (!settings) return <PageLoader full />
   return <div className="public-site">
     <BackgroundLayer />
     <a className="skip-link" href="#main-content">Skip to content</a>
@@ -65,6 +65,7 @@ function SiteFooter({ settings }) {
 
 export function PageIntro({ label, title, text }) { return <Reveal as="header" className="page-intro"><small className="section-label">{label}</small><h1>{title}</h1>{text && <p>{text}</p>}</Reveal> }
 export function PageState({ title = 'Loading…', text }) { return <div className="public-state"><span className="state-mark">K</span><h1>{title}</h1>{text && <p>{text}</p>}</div> }
+export function PageLoader({ full = false }) { return <div className={`public-loader ${full ? 'full' : ''}`} role="status" aria-label="Loading"><span className="loader-aperture" aria-hidden="true"><i /><i /><i /><i /><i /><i /></span><span className="loader-track" aria-hidden="true"><b /></span></div> }
 
 export function ProjectCard({ project, index }) {
   return <Reveal as={Link} stagger={(index % 2) * 110} className="project-card" to={`/portfolio/${project.slug}`}>
