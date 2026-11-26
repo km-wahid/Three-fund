@@ -1,6 +1,6 @@
 # Videographer Portfolio
 
-A Vite + React portfolio with a private Studio Admin, Express API, YouTube-only projects, and image-only uploads. Local development uses SQLite and the local filesystem; Netlify production uses Netlify Database and Netlify Blobs.
+A Vite + React portfolio with a private Studio Admin, Express API, video and image projects, and image-only uploads. Local development uses SQLite and the local filesystem; Netlify production uses Netlify Database and Netlify Blobs.
 
 All three phases are implemented: API and Studio Admin, dedicated public pages and dynamic SEO, plus settings-driven backgrounds and motion. Work is intentionally kept on `/portfolio` rather than repeated as a grid on the home page.
 
@@ -62,7 +62,7 @@ Regular `npm run dev` continues to use local SQLite and `uploads/` without requi
 
 ## API notes
 
-- Project forms accept YouTube watch, `youtu.be`, Shorts, and embed links. The server stores only the extracted video ID.
+- Project forms accept YouTube watch, `youtu.be`, Shorts, and embed links. The server stores only the extracted video ID. Facebook and other HTTP(S) video links open on their platform. Image-only projects use an uploaded project image.
 - Uploads accept genuine JPEG, PNG, and WebP files up to 10 MB, remove metadata, and produce optimized WebP files.
 - Authenticated writes require the session CSRF token and an allowed request origin.
 - API success responses use `{ "data": ... }`; failures use `{ "error": { "code", "message", "fields" } }`.

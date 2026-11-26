@@ -98,6 +98,70 @@ test("creates a project from a YouTube URL and stores only the ID", async () => 
   assert.deepEqual(stored, { youtube_id: "M7lc1UVf-VE" });
 });
 
+test("filters Media Archives by group and subcategory and accepts image-only projects", async () => {
+  const image = "/uploads/abcd.webp";
+  const response = await agent
+    .post("/api/admin/projects")
+    .set("Origin", origin)
+    .set("X-CSRF-Token", csrf)
+    .send({ title: "Campaign Poster", category: "Event Posters", customThumbnail: image, campaignHighlight: true, duration: "01:30" })
+    .expect(201);
+  assert.equal(response.body.data.youtubeId, "");
+  assert.equal(response.body.data.thumbnailUrl, image);
+
+  for (const category of ["Graphics Design", "Event Posters"]) {
+    const result = await request(app).get("/api/projects").query({ category }).expect(200);
+    assert.deepEqual(result.body.data.map((item) => item.id), [response.body.data.id]);
+  }
+  const highlights = await request(app).get("/api/projects").query({ campaign: "true" }).expect(200);
+  assert.deepEqual(highlights.body.data.map((item) => item.id), [response.body.data.id]);
+  assert.equal(highlights.body.data[0].duration, "01:30");
+  assert.equal(highlights.body.data[0].campaignHighlight, true);
+  await agent.put(`/api/admin/projects/${response.body.data.id}`)
+    .set("Origin", origin)
+    .set("X-CSRF-Token", csrf)
+    .send({ title: "Campaign Poster", category: "Event Posters", customThumbnail: image, duration: "" })
+    .expect(200);
+  const cleared = await request(app).get("/api/projects").query({ campaign: "true" }).expect(200);
+  assert.deepEqual(cleared.body.data, []);
+  const video = await request(app).get("/api/projects").query({ category: "Video Production" }).expect(200);
+  assert.ok(video.body.data.some((item) => item.category === "Documentaries"));
+  assert.ok(!video.body.data.some((item) => item.id === response.body.data.id));
+
+  await agent
+    .post("/api/admin/projects")
+    .set("Origin", origin)
+    .set("X-CSRF-Token", csrf)
+    .send({ title: "Missing media", category: "Behind The Scenes" })
+    .expect(422);
+});
+
+test("stores external video links and keeps YouTube inline", async () => {
+  const write = (route, videoUrl) => {
+    const call = route ? agent.put(`/api/admin/projects/${route}`) : agent.post("/api/admin/projects");
+    return call.set("Origin", origin).set("X-CSRF-Token", csrf)
+      .send({ title: "Platform video", category: "Video Production", videoUrl });
+  };
+
+  const facebook = "https://www.facebook.com/watch/?v=123456";
+  const result = await write(null, facebook).expect(201);
+  const { id, slug } = result.body.data;
+  assert.equal(result.body.data.youtubeId, "");
+  assert.equal(result.body.data.externalVideoUrl, facebook);
+  assert.equal(result.body.data.thumbnailUrl, "/cinema-camera-hero-640.webp");
+
+  const vimeo = "https://vimeo.com/123456";
+  await write(id, vimeo).expect(200);
+  const publicProject = await request(app).get(`/api/projects/${slug}`).expect(200);
+  assert.equal(publicProject.body.data.externalVideoUrl, vimeo);
+
+  const youtube = await write(id, "https://www.youtube-nocookie.com/embed/M7lc1UVf-VE").expect(200);
+  assert.equal(youtube.body.data.youtubeId, "M7lc1UVf-VE");
+  assert.equal(youtube.body.data.externalVideoUrl, "");
+  await write(id, "javascript:alert(1)").expect(422);
+  await write(id, "https://www.youtube.com/watch").expect(422);
+});
+
 test("validates project fields and creates unique slugs", async () => {
   const invalid = await agent
     .post("/api/admin/projects")
@@ -249,6 +313,54 @@ test("only successful public content reads opt into CDN caching", async () => {
     assert.equal(response.headers["netlify-cdn-cache-control"], undefined);
     assert.equal(response.headers["cache-control"], "no-store");
   }
+});
+
+test("creates persistent archive categories and subcategories for projects", async () => {
+  const create = (name, parent = "") => agent.post("/api/admin/settings/archive-categories")
+    .set("Origin", origin)
+    .set("X-CSRF-Token", csrf)
+    .send({ name, parent });
+  await create("Editorial").expect(201);
+  await create("Case Studies", "Editorial").expect(201);
+  await create("editorial").expect(422);
+  await create("Unknown child", "Missing parent").expect(422);
+  await create("Campaign Highlights").expect(422);
+  await request(app).post("/api/admin/settings/archive-categories")
+    .send({ name: "Unauthorized" }).expect(401);
+
+  const project = await agent.post("/api/admin/projects")
+    .set("Origin", origin)
+    .set("X-CSRF-Token", csrf)
+    .send({ title: "Editorial Project", category: "Case Studies", customThumbnail: "/uploads/abcd.webp" })
+    .expect(201);
+
+  for (const category of ["Editorial", "Case Studies"]) {
+    const result = await request(app).get("/api/projects").query({ category }).expect(200);
+    assert.deepEqual(result.body.data.map((item) => item.id), [project.body.data.id]);
+  }
+  await agent.put("/api/admin/settings")
+    .set("Origin", origin)
+    .set("X-CSRF-Token", csrf)
+    .send({ archiveCovers: { Editorial: "/uploads/abcd.webp" } }).expect(200);
+  const settings = await request(app).get("/api/settings").expect(200);
+  assert.deepEqual(settings.body.data.archiveTaxonomy.Editorial, ["Case Studies"]);
+  assert.equal(settings.body.data.archiveCovers.Editorial, "/uploads/abcd.webp");
+});
+
+test("saves, validates, and clears archive category covers", async () => {
+  const cover = "/uploads/abcd.webp";
+  const write = (archiveCovers) => agent.put("/api/admin/settings")
+    .set("Origin", origin)
+    .set("X-CSRF-Token", csrf)
+    .send({ archiveCovers });
+  await write({ "Video Production": cover }).expect(200);
+  await write({ "Graphics Design": cover }).expect(200);
+  const settings = await request(app).get("/api/settings").expect(200);
+  assert.equal(settings.body.data.archiveCovers["Video Production"], cover);
+  assert.equal(settings.body.data.archiveCovers["Graphics Design"], cover);
+  await write({ "Video Production": "https://example.com/cover.jpg" }).expect(422);
+  const cleared = await write({ "Video Production": "" }).expect(200);
+  assert.equal(cleared.body.data.archiveCovers["Video Production"], "");
 });
 
 test("rejects unsafe settings links and non-uploaded asset paths", async () => {

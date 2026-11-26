@@ -1,3 +1,4 @@
+import { archiveCategories, archiveCategoriesFor, archiveCategory, legacyCategories } from "../shared/media-archives.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -6,9 +7,9 @@ import rateLimit from "express-rate-limit";
 import multer from "multer";
 import sharp from "sharp";
 import bcrypt from "bcrypt";
-import { categories, defaultSettings, fonts } from "./defaults.js";
+import { defaultSettings, fonts } from "./defaults.js";
 import { config as defaultConfig } from "./config.js";
-import { getSettings, saveSettings } from "./settings-db.js";
+import { archiveCategoryPrefix, getArchiveTaxonomy, getSettings, saveSettings } from "./settings-db.js";
 import { extractYouTubeId, youtubeThumbnail } from "./youtube.js";
 import { sitemapXml } from "./seo.js";
 
@@ -68,14 +69,17 @@ function projectJson(row) {
     id: row.id,
     title: row.title,
     slug: row.slug,
-    category: row.category,
+    category: archiveCategory(row.category),
     youtubeId: row.youtube_id,
+    externalVideoUrl: row.external_video_url || "",
     customThumbnail: row.custom_thumbnail || "",
-    thumbnailUrl: row.custom_thumbnail || youtubeThumbnail(row.youtube_id),
+    thumbnailUrl: row.custom_thumbnail || (row.youtube_id ? youtubeThumbnail(row.youtube_id) : "/cinema-camera-hero-640.webp"),
     description: row.description,
     tools: JSON.parse(row.tools || "[]"),
     credits: row.credits,
     featured: bool(row.featured),
+    campaignHighlight: bool(row.campaign_highlight),
+    duration: row.duration || "",
     sortOrder: row.sort_order,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -109,18 +113,36 @@ function messageJson(row) {
   };
 }
 
-function validateProject(input) {
+function validateProject(input, taxonomy) {
   const errors = {};
   const title = cleanText(input.title, 120);
-  const category = cleanText(input.category, 40);
+  const category = archiveCategory(cleanText(input.category, 40));
   let youtubeId = "";
+  let externalVideoUrl = "";
   if (!title) errors.title = "Title is required";
-  if (!categories.includes(category))
+  if (!archiveCategories(taxonomy).includes(category))
     errors.category = "Choose a valid category";
+  const videoField = Object.hasOwn(input, "videoUrl") ? "videoUrl" : "youtubeUrl";
+  const videoInput = input[videoField];
   try {
-    youtubeId = extractYouTubeId(input.youtubeUrl);
+    if (videoInput != null && (typeof videoInput !== "string" || videoInput.trim())) {
+      if (videoField === "youtubeUrl") {
+        youtubeId = extractYouTubeId(videoInput);
+      } else {
+        if (typeof videoInput !== "string" || videoInput.length > 2048)
+          throw new Error("Enter a valid video URL");
+        const url = new URL(videoInput.trim());
+        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password)
+          throw new Error("Use an HTTP or HTTPS video URL without credentials");
+        if (/^(?:[^.]+\.)*(?:youtube\.com|youtu\.be|youtube-nocookie\.com)$/i.test(url.hostname)) {
+          youtubeId = extractYouTubeId(url.href);
+        } else {
+          externalVideoUrl = url.href;
+        }
+      }
+    }
   } catch (error) {
-    errors.youtubeUrl = error.message;
+    errors[videoField] = error instanceof TypeError ? "Enter a valid video URL" : error.message;
   }
   const tools = Array.isArray(input.tools)
     ? input.tools
@@ -132,20 +154,30 @@ function validateProject(input) {
         .map((tool) => tool.trim())
         .filter(Boolean)
         .slice(0, 20);
+  const duration = cleanText(input.duration, 20);
+  if (duration && !/^(?:\d+:)?\d+:[0-5]\d$/.test(duration))
+    errors.duration = "Use a duration like 01:30";
   const customThumbnail = cleanText(input.customThumbnail, 300);
   if (customThumbnail && !assetPattern.test(customThumbnail))
     errors.customThumbnail = "Upload the thumbnail through Studio Admin";
+  if (!youtubeId && !externalVideoUrl && !customThumbnail && !errors[videoField]) {
+    errors[videoField] = "Add a video link or upload a project image";
+    errors.customThumbnail = errors[videoField];
+  }
   return {
     errors,
     value: {
       title,
       category,
       youtubeId,
+      externalVideoUrl,
       customThumbnail,
       description: cleanText(input.description, 10000),
       tools,
       credits: cleanText(input.credits, 3000),
       featured: input.featured ? 1 : 0,
+      campaignHighlight: input.campaignHighlight ? 1 : 0,
+      duration,
       sortOrder: Number.isFinite(Number(input.sortOrder))
         ? Math.trunc(Number(input.sortOrder))
         : 0,
@@ -168,7 +200,7 @@ function validatePost(input) {
   return { errors, value };
 }
 
-function validateSettings(input) {
+function validateSettings(input, current) {
   const errors = {};
   if (
     "contactEmail" in input &&
@@ -193,6 +225,18 @@ function validateSettings(input) {
     input.collageImages.some((value) => !assetPattern.test(value))
   )
     errors.collageImages = "Collage images must be Studio uploads";
+  if ("archiveCovers" in input) {
+    const covers = input.archiveCovers;
+    if (!covers || typeof covers !== "object" || Array.isArray(covers)) {
+      errors.archiveCovers = "Choose a cover image for each archive category";
+    } else {
+      for (const group of Object.keys(current.archiveTaxonomy)) {
+        const cover = covers[group];
+        if (cover !== undefined && (typeof cover !== "string" || (cover && !assetPattern.test(cover))))
+          errors[`archiveCovers.${group}`] = "Upload this cover through Studio Admin";
+      }
+    }
+  }
   if (input.socialLinks && typeof input.socialLinks === "object") {
     for (const key of ["facebook", "instagram", "linkedin", "youtube"])
       if (input.socialLinks[key] && !safeHttpUrl(input.socialLinks[key]))
@@ -253,6 +297,10 @@ function sanitizeSettings(input, current) {
       .map((item) => cleanText(item, 100))
       .filter(Boolean)
       .slice(0, 20);
+  if (input.archiveCovers)
+    value.archiveCovers = Object.fromEntries(Object.keys(current.archiveTaxonomy).map((group) => [
+      group, input.archiveCovers[group] ?? current.archiveCovers?.[group] ?? "",
+    ]));
   if (input.socialLinks && typeof input.socialLinks === "object") {
     value.socialLinks = Object.fromEntries(
       ["facebook", "instagram", "linkedin", "youtube"].map((key) => [
@@ -423,10 +471,15 @@ export function createApp(db, options = {}) {
   app.get("/api/projects", async (req, res) => {
     const clauses = [];
     const values = [];
-    if (categories.includes(req.query.category)) {
-      clauses.push("category = ?");
-      values.push(req.query.category);
+    if (typeof req.query.category === "string") {
+      const taxonomy = await getArchiveTaxonomy(db);
+      if (archiveCategories(taxonomy).includes(archiveCategory(req.query.category))) {
+        const matches = archiveCategoriesFor(req.query.category, taxonomy);
+        clauses.push(`category IN (${matches.map(() => "?").join(", ")})`);
+        values.push(...matches);
+      }
     }
+    if (req.query.campaign === "true") clauses.push("campaign_highlight = 1");
     if (req.query.featured === "true") clauses.push("featured = 1");
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 100));
     const offset = Math.max(0, Number(req.query.offset) || 0);
@@ -577,7 +630,7 @@ export function createApp(db, options = {}) {
     }),
   );
   admin.post("/projects", requireCsrf, async (req, res) => {
-    const { errors, value } = validateProject(req.body || {});
+    const { errors, value } = validateProject(req.body || {}, await getArchiveTaxonomy(db));
     if (Object.keys(errors).length)
       return res
         .status(422)
@@ -593,19 +646,22 @@ export function createApp(db, options = {}) {
     const result = await db
       .prepare(
         `INSERT INTO projects
-      (title, slug, category, youtube_id, custom_thumbnail, description, tools, credits, featured, sort_order, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (title, slug, category, youtube_id, external_video_url, custom_thumbnail, description, tools, credits, featured, campaign_highlight, duration, sort_order, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         value.title,
         slug,
         value.category,
         value.youtubeId,
+        value.externalVideoUrl,
         value.customThumbnail || null,
         value.description,
         JSON.stringify(value.tools),
         value.credits,
         value.featured,
+        value.campaignHighlight,
+        value.duration,
         value.sortOrder,
         stamp,
         stamp,
@@ -622,7 +678,7 @@ export function createApp(db, options = {}) {
       return res
         .status(404)
         .json({ error: { code: "NOT_FOUND", message: "Project not found" } });
-    const { errors, value } = validateProject(req.body || {});
+    const { errors, value } = validateProject(req.body || {}, await getArchiveTaxonomy(db));
     if (Object.keys(errors).length)
       return res
         .status(422)
@@ -635,17 +691,20 @@ export function createApp(db, options = {}) {
         });
     const slug = await uniqueSlug(db, "projects", value.title, req.params.id);
     await db.prepare(
-      `UPDATE projects SET title=?, slug=?, category=?, youtube_id=?, custom_thumbnail=?, description=?, tools=?, credits=?, featured=?, sort_order=?, updated_at=? WHERE id=?`,
+      `UPDATE projects SET title=?, slug=?, category=?, youtube_id=?, external_video_url=?, custom_thumbnail=?, description=?, tools=?, credits=?, featured=?, campaign_highlight=?, duration=?, sort_order=?, updated_at=? WHERE id=?`,
     ).run(
       value.title,
       slug,
       value.category,
       value.youtubeId,
+      value.externalVideoUrl,
       value.customThumbnail || null,
       value.description,
       JSON.stringify(value.tools),
       value.credits,
       value.featured,
+      value.campaignHighlight,
+      value.duration,
       value.sortOrder,
       now(),
       req.params.id,
@@ -757,8 +816,29 @@ export function createApp(db, options = {}) {
   });
 
   admin.get("/settings", async (_req, res) => res.json({ data: await getSettings(db) }));
+  admin.post("/settings/archive-categories", requireCsrf, async (req, res) => {
+    const name = cleanText(req.body?.name).replace(/\s+/g, " ");
+    const parent = cleanText(req.body?.parent, 40);
+    const taxonomy = await getArchiveTaxonomy(db);
+    const key = name.toLowerCase();
+    const reserved = [...archiveCategories(taxonomy), ...Object.keys(legacyCategories), "All", "All work", "Campaign Highlights", "__proto__", "constructor", "prototype"];
+    if (!name || name.length > 40 || reserved.some((label) => label.toLowerCase() === key) ||
+        (parent && !Object.hasOwn(taxonomy, parent))) {
+      return res.status(422).json({
+        error: { code: "VALIDATION", message: "Use a unique name of up to 40 characters and an existing parent category." },
+      });
+    }
+    const { changes } = await db.prepare(
+      "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING",
+    ).run(archiveCategoryPrefix + key, JSON.stringify({ name, parent }));
+    if (!changes) {
+      return res.status(409).json({ error: { code: "CONFLICT", message: "This category name already exists." } });
+    }
+    res.status(201).json({ data: await getArchiveTaxonomy(db) });
+  });
   admin.put("/settings", requireCsrf, async (req, res) => {
-    const errors = validateSettings(req.body || {});
+    const current = await getSettings(db);
+    const errors = validateSettings(req.body || {}, current);
     if (Object.keys(errors).length)
       return res
         .status(422)
@@ -771,7 +851,7 @@ export function createApp(db, options = {}) {
         });
     const settings = await saveSettings(
       db,
-      sanitizeSettings(req.body || {}, await getSettings(db)),
+      sanitizeSettings(req.body || {}, current),
     );
     res.json({ data: settings });
   });

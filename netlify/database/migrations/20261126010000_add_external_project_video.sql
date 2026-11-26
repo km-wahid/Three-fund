@@ -1,0 +1,2 @@
+ALTER TABLE projects
+  ADD COLUMN IF NOT EXISTS external_video_url TEXT NOT NULL DEFAULT '';

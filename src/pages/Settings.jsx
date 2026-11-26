@@ -1,3 +1,4 @@
+import { mediaArchives } from '../../shared/media-archives'
 import { useEffect, useState } from 'react'
 import { useAuth } from '../AuthContext'
 import { adminApi } from '../api'
@@ -11,8 +12,11 @@ export default function Settings() {
   const [notice, setNotice] = useState('')
   const [noticeType, setNoticeType] = useState('success')
   const [busy, setBusy] = useState(false)
+  const [archiveName, setArchiveName] = useState('')
+  const [archiveParent, setArchiveParent] = useState('')
   useEffect(() => { adminApi('/settings', session.csrfToken).then(setForm).catch((error) => { setNoticeType('error'); setNotice(error.message) }) }, [session.csrfToken])
   if (!form) return <div className="center-screen"><span className="loader" />Loading settings…</div>
+  const archiveGroups = Object.keys(form.archiveTaxonomy || mediaArchives)
   const set = (key, value) => setForm((current) => ({ ...current, [key]: value }))
   const setNested = (group, key, value) => setForm((current) => ({ ...current, [group]: { ...current[group], [key]: value } }))
   const setArray = (key, index, field, value) => setForm((current) => ({ ...current, [key]: current[key].map((item, itemIndex) => itemIndex === index ? { ...item, [field]: value } : item) }))
@@ -24,12 +28,33 @@ export default function Settings() {
       setNoticeType('error'); setNotice(details || error.message); window.scrollTo({ top: 0, behavior: 'smooth' })
     } finally { setBusy(false) }
   }
-  async function upload(key, file, append = false) {
+  async function addArchiveCategory() {
+    if (!archiveName.trim()) return
+    setBusy(true)
+    setNotice('')
+    try {
+      const archiveTaxonomy = await adminApi('/settings/archive-categories', session.csrfToken, {
+        method: 'POST', body: { name: archiveName, parent: archiveParent },
+      })
+      set('archiveTaxonomy', archiveTaxonomy)
+      setArchiveName('')
+      setNoticeType('success')
+      setNotice(archiveParent ? 'Subcategory created.' : 'Category created.')
+    } catch (error) {
+      setNoticeType('error')
+      setNotice(error.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  async function upload(key, file, append = false, nestedKey) {
     if (!file) return
     setBusy(true)
     try {
       const image = await uploadImage(file, session.csrfToken)
-      append ? set(key, [...form[key], image.url]) : set(key, image.url)
+      if (nestedKey) setNested(key, nestedKey, image.url)
+      else if (append) set(key, [...form[key], image.url])
+      else set(key, image.url)
     } catch (error) { setNotice(error.message) } finally { setBusy(false) }
   }
   return <><PageHeader title="Site settings" />
@@ -56,11 +81,29 @@ export default function Settings() {
           <Field label="About story heading"><input value={form.aboutStoryTitle || ''} onChange={(e) => set('aboutStoryTitle', e.target.value)} /></Field>
           <Field label="About final heading"><textarea rows="2" value={form.aboutFinaleTitle || ''} onChange={(e) => set('aboutFinaleTitle', e.target.value)} /></Field>
           <Field label="About final text"><textarea rows="3" value={form.aboutFinaleText || ''} onChange={(e) => set('aboutFinaleText', e.target.value)} /></Field>
-          <div className="split"><Field label="Portfolio title"><input value={form.portfolioTitle || ''} onChange={(e) => set('portfolioTitle', e.target.value)} /></Field><Field label="Blog title"><input value={form.blogTitle || ''} onChange={(e) => set('blogTitle', e.target.value)} /></Field></div>
+          <div className="split"><Field label="Media Archives title"><input value={form.portfolioTitle || ''} onChange={(e) => set('portfolioTitle', e.target.value)} /></Field><Field label="Blog title"><input value={form.blogTitle || ''} onChange={(e) => set('blogTitle', e.target.value)} /></Field></div>
           <Field label="Contact heading"><input value={form.contactHeadline || ''} onChange={(e) => set('contactHeadline', e.target.value)} /></Field>
           <Field label="Contact introduction"><textarea rows="3" value={form.contactIntro || ''} onChange={(e) => set('contactIntro', e.target.value)} /></Field>
           <Field label="Contact project types" hint="One option per line"><textarea rows="5" value={(form.contactProjectTypes || []).join('\n')} onChange={(e) => set('contactProjectTypes', e.target.value.split('\n'))} /></Field>
           <div className="split"><Field label="Footer kicker"><input value={form.footerKicker || ''} onChange={(e) => set('footerKicker', e.target.value)} /></Field><Field label="Footer heading"><input value={form.footerHeadline || ''} onChange={(e) => set('footerHeadline', e.target.value)} /></Field></div>
+        </SettingsSection>
+        <SettingsSection title="Media Archives categories" intro="Create a category, or choose a parent to add a subcategory.">
+          <div className="split">
+            <Field label="Name"><input value={archiveName} maxLength={40} onChange={(event) => setArchiveName(event.target.value)} onKeyDown={(event) => {
+              if (event.key === 'Enter') { event.preventDefault(); if (!busy) addArchiveCategory() }
+            }} /></Field>
+            <Field label="Parent category"><select value={archiveParent} onChange={(event) => setArchiveParent(event.target.value)}>
+              <option value="">None (top-level category)</option>
+              {archiveGroups.map((name) => <option key={name}>{name}</option>)}
+            </select></Field>
+          </div>
+          <button type="button" className="secondary" disabled={busy || !archiveName.trim()} onClick={addArchiveCategory}>{archiveParent ? 'Add subcategory' : 'Add category'}</button>
+          <ul className="archive-category-list">
+            {archiveGroups.map((name) => <li key={name}><strong>{name}</strong>{(form.archiveTaxonomy || mediaArchives)[name].length > 0 && <ul>{(form.archiveTaxonomy || mediaArchives)[name].map((child) => <li key={child}>{child}</li>)}</ul>}</li>)}
+          </ul>
+        </SettingsSection>
+        <SettingsSection title="Media Archives covers" intro="Upload a cover for each category card. Without a cover, the card uses a project thumbnail when available.">
+          {archiveGroups.map((group) => <ImageField key={group} label={group} value={form.archiveCovers?.[group] || ''} onChange={(value) => setNested('archiveCovers', group, value)} onUpload={(file) => upload('archiveCovers', file, false, group)} />)}
         </SettingsSection>
         <SettingsSection title="Visual system" intro="A small set of choices keeps the site coherent.">
           <div className="color-grid"><ColorField label="Accent" value={form.accentColor} onChange={(value) => set('accentColor', value)} /><ColorField label="Background" value={form.backgroundColor} onChange={(value) => set('backgroundColor', value)} /><ColorField label="Text" value={form.textColor} onChange={(value) => set('textColor', value)} /></div>

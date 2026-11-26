@@ -16,17 +16,18 @@ export const defaultSettings = {
   aboutFinaleTitle: 'Technique should disappear. The feeling should remain.',
   aboutFinaleText: 'I believe the strongest work does not call attention to the edit—it draws people deeper into the story.',
   portfolioTitle: 'Media Archives',
+  archiveCovers: {},
   blogTitle: 'Process, perspective, and the spaces between cuts.',
   contactHeadline: 'Bring the idea. We’ll find its rhythm.',
   contactIntro: 'Share the shape of the project, where it stands, and what you want the audience to feel.',
   contactProjectTypes: ['Video editing', 'Documentary', 'Short video', 'Motion graphics', 'Something else'],
   footerKicker: 'Have a story worth shaping?',
   footerHeadline: 'Let’s make the frame mean something.',
-  accentColor: '#ff0000',
-  backgroundColor: '#000000',
-  textColor: '#f2f1e9',
+  accentColor: '#ef4444',
+  backgroundColor: '#0b0809',
+  textColor: '#f7f2f2',
   font: 'Manrope',
-  backgroundMode: 'gradient',
+  backgroundMode: 'solid',
   collageImages: [],
   animationsEnabled: true,
   socialLinks: { facebook: '', instagram: '', linkedin: '', youtube: '' },
@@ -46,4 +47,3 @@ export const defaultSettings = {
 }
 
 export const fonts = ['Manrope', 'Inter', 'DM Sans', 'Space Grotesk', 'Playfair Display']
-export const categories = ['Short Video', 'Documentary', 'Graphics']

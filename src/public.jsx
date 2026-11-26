@@ -43,14 +43,14 @@ export function PublicLayout({ contentRevision = 0 }) {
     <BackgroundLayer />
     <a className="skip-link" href="#main-content">Skip to content</a>
     <div className="site-topbar">
-      <a href={`mailto:${settings.contactEmail}`}><span aria-hidden="true">✉</span>{settings.contactEmail}</a>
+      <a href={`mailto:${settings.contactEmail}`}>{settings.contactEmail}</a>
       <div className="topbar-socials">{['facebook', 'instagram', 'linkedin'].map((name) => { const value = settings.socialLinks?.[name]; return safeExternal(value) ? <a key={name} href={value} target="_blank" rel="noreferrer" aria-label={name}><SocialIcon name={name} /></a> : <span key={name} className="social-unavailable" title={`Add the ${name} URL in Studio Admin`} aria-label={`${name} link not configured`}><SocialIcon name={name} /></span> })}</div>
     </div>
     <header className="site-header">
       <Link className="site-brand" to="/">{settings.logo ? <img src={settings.logo} alt={settings.siteName} /> : <><BrandMark /><strong>{settings.siteName}</strong></>}</Link>
       <button className="menu-toggle" aria-expanded={open} aria-controls="site-nav" onClick={() => setOpen(!open)}>{open ? 'Close' : 'Menu'}</button>
       <nav id="site-nav" className={open ? 'open' : ''} aria-label="Main navigation">
-        <NavLink to="/" end>Home</NavLink><NavLink to="/about">About</NavLink><NavLink to="/portfolio">Portfolio</NavLink><NavLink to="/blog">Blog &amp; News</NavLink><NavLink to="/contact">Contact</NavLink>
+        <NavLink to="/" end>Home</NavLink><NavLink to="/about">About</NavLink><NavLink to="/portfolio">Media Archives</NavLink><NavLink to="/blog">Blog &amp; News</NavLink><NavLink to="/contact">Contact</NavLink>
       </nav>
     </header>
     <main id="main-content" className="route-frame" key={`${location.pathname}-${contentRevision}`}><Outlet /></main>
@@ -69,7 +69,7 @@ export function PageLoader({ full = false }) { return <div className={`public-lo
 
 export function ProjectCard({ project, index }) {
   return <Reveal as={Link} stagger={(index % 2) * 110} className="project-card" to={`/portfolio/${project.slug}`}>
-    <div className="project-media"><img src={project.thumbnailUrl} alt="" loading={index > 1 ? 'lazy' : 'eager'} /><span className="project-index">{String(index + 1).padStart(2, '0')}</span><span className="view-cue">View film ↗</span></div>
+    <div className="project-media"><img src={project.thumbnailUrl} alt="" loading={index > 1 ? 'lazy' : 'eager'} /><span className="project-index">{String(index + 1).padStart(2, '0')}</span><span className="view-cue">{project.youtubeId ? 'View film' : 'View project'} ↗</span></div>
     <div><small>{project.category}</small><h3>{project.title}</h3></div>
   </Reveal>
 }

@@ -11,9 +11,11 @@ export function extractYouTubeId(input) {
   }
 
   const host = url.hostname.toLowerCase().replace(/^www\./, '')
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Use an HTTP or HTTPS YouTube URL without credentials')
   let id = ''
   if (host === 'youtu.be') id = url.pathname.split('/').filter(Boolean)[0] || ''
-  else if (host === 'youtube.com' || host === 'm.youtube.com') {
+  else if (host === 'youtube-nocookie.com' && url.pathname.startsWith('/embed/')) id = url.pathname.split('/')[2] || ''
+  else if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') {
     if (url.pathname === '/watch') id = url.searchParams.get('v') || ''
     else {
       const [kind, value] = url.pathname.split('/').filter(Boolean)

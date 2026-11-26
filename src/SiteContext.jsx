@@ -15,8 +15,8 @@ const fallbackSettings = {
   portfolioTitle: 'Media Archives', blogTitle: 'Process, perspective, and the spaces between cuts.',
   contactHeadline: 'Bring the idea. We’ll find its rhythm.', contactIntro: 'Tell me about the project.', contactProjectTypes: ['Video editing', 'Documentary', 'Short video', 'Motion graphics', 'Something else'],
   footerKicker: 'Have a story worth shaping?', footerHeadline: 'Let’s make the frame mean something.',
-  accentColor: '#ff0000', backgroundColor: '#000000', textColor: '#f2f1e9', font: 'Manrope',
-  backgroundMode: 'gradient', collageImages: [], animationsEnabled: true,
+  accentColor: '#ef4444', backgroundColor: '#0b0809', textColor: '#f7f2f2', font: 'Manrope',
+  backgroundMode: 'solid', collageImages: [], animationsEnabled: true,
   socialLinks: { facebook: '', instagram: '', linkedin: '', youtube: '' }, contactEmail: 'hello@example.com', aboutText: 'Filmmaker and editor focused on purposeful visual stories.', aboutPhoto: '',
   services: [], stats: [],
 }
