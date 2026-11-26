@@ -234,49 +234,21 @@ test("saves every available background mode", async () => {
   }
 });
 
-test("notifies open public pages after an admin content update", async () => {
-  const server = app.listen(0);
-  const controller = new AbortController();
-  try {
-    const address = server.address();
-    const response = await fetch(`http://127.0.0.1:${address.port}/api/updates`, {
-      signal: controller.signal,
-    });
-    assert.match(response.headers.get("content-type"), /text\/event-stream/);
-    const reader = response.body.getReader();
-    await reader.read();
-    const update = reader.read();
-    await agent
-      .put("/api/admin/settings")
-      .set("Origin", origin)
-      .set("X-CSRF-Token", csrf)
-      .send({ backgroundMode: "gradient" })
+test("only successful public content reads opt into CDN caching", async () => {
+  for (const path of ["/api/settings", "/api/projects", "/api/posts"]) {
+    await request(app)
+      .get(path)
+      .expect("Netlify-CDN-Cache-Control", "public, s-maxage=60")
+      .expect("Cache-Control", "no-store")
       .expect(200);
-    const result = await Promise.race([
-      update,
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error("Public update was not published")), 1000),
-      ),
-    ]);
-    assert.match(new TextDecoder().decode(result.value), /data: \d+/);
-    await reader.cancel();
-  } finally {
-    controller.abort();
-    await new Promise((resolve) => server.close(resolve));
   }
-});
 
-test("commits a fresh public revision before an admin save completes", async () => {
-  const before = await request(app).get("/api/content-version").expect(200);
-  await agent
-    .put("/api/admin/settings")
-    .set("Origin", origin)
-    .set("X-CSRF-Token", csrf)
-    .send({ backgroundMode: "spotlight" })
-    .expect(200);
-  const after = await request(app).get("/api/content-version").expect(200);
-  assert.notEqual(after.body.data, before.body.data);
-  assert.match(after.headers["cache-control"], /no-store/);
+  const missing = await request(app).get("/api/posts/missing-post").expect(404);
+  const admin = await agent.get("/api/admin/settings").expect(200);
+  for (const response of [missing, admin]) {
+    assert.equal(response.headers["netlify-cdn-cache-control"], undefined);
+    assert.equal(response.headers["cache-control"], "no-store");
+  }
 });
 
 test("rejects unsafe settings links and non-uploaded asset paths", async () => {

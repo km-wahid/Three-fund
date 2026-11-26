@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react'
+import { useLocation } from 'react-router-dom'
 import { api } from './api'
 
 const SiteContext = createContext(null)
@@ -26,25 +27,29 @@ function initialSettings() {
 }
 
 export function SiteProvider({ children }) {
+  const { pathname } = useLocation()
   const [settings, setSettings] = useState(initialSettings)
   const [error, setError] = useState('')
   useEffect(() => {
-    const load = () => api('/api/settings', { cache: 'no-store' }).then((data) => { setSettings(data); localStorage.setItem('site-settings-cache', JSON.stringify(data)); setError('') }).catch((reason) => setError(reason.message))
-    const refresh = () => { load(); window.dispatchEvent(new Event('site-content-updated')) }
-    let version = ''
-    const poll = () => api('/api/content-version', { cache: 'no-store' }).then((next) => {
-      if (version && next !== version) refresh()
-      version = next
-    }).catch(() => {})
-    const updates = new EventSource('/api/updates')
-    updates.onmessage = refresh
-    const syncTab = (event) => { if (event.key === 'site-content-updated') refresh() }
-    load(); poll()
-    const timer = window.setInterval(poll, 4000)
-    window.addEventListener('focus', load)
+    let active = true
+    const load = () => api('/api/settings').then((data) => {
+      if (!active) return
+      setSettings(data)
+      localStorage.setItem('site-settings-cache', JSON.stringify(data))
+      setError('')
+    }).catch((reason) => { if (active) setError(reason.message) })
+    const syncTab = (event) => {
+      if (event.key !== 'site-content-updated') return
+      load()
+      window.dispatchEvent(new Event('site-content-updated'))
+    }
+    load()
     window.addEventListener('storage', syncTab)
-    return () => { updates.close(); window.clearInterval(timer); window.removeEventListener('focus', load); window.removeEventListener('storage', syncTab) }
-  }, [])
+    return () => {
+      active = false
+      window.removeEventListener('storage', syncTab)
+    }
+  }, [pathname])
   useEffect(() => {
     const update = () => { document.documentElement.dataset.visibility = document.hidden ? 'hidden' : 'visible' }
     update(); document.addEventListener('visibilitychange', update)

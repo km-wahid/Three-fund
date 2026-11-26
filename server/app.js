@@ -414,40 +414,12 @@ export function createApp(db, options = {}) {
   };
 
   app.get("/api/health", (_req, res) => res.json({ data: { ok: true } }));
-  const updateStreams = new Set();
-  app.get("/api/updates", (req, res) => {
-    res.set({
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-store",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no",
-    });
-    res.flushHeaders();
-    res.write("event: ready\ndata: connected\n\n");
-    updateStreams.add(res);
-    const heartbeat = setInterval(() => res.write(": keep-alive\n\n"), 25000);
-    req.on("close", () => {
-      clearInterval(heartbeat);
-      updateStreams.delete(res);
-    });
-  });
-  const publishUpdate = () => {
-    const message = `data: ${Date.now()}\n\n`;
-    for (const stream of updateStreams) stream.write(message);
-  };
-  const markContentUpdated = async () => {
-    await db.prepare(`INSERT INTO settings (key, value) VALUES (?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(
-      "contentRevision",
-      JSON.stringify(crypto.randomUUID()),
-    );
-    publishUpdate();
-  };
-  app.get("/api/content-version", async (_req, res) => {
-    const row = await db.prepare("SELECT value FROM settings WHERE key = ?").get("contentRevision");
-    res.json({ data: row ? JSON.parse(row.value) : "0" });
-  });
-  app.get("/api/settings", async (_req, res) => res.json({ data: await getSettings(db) }));
+  const sendPublicContent = (res, data) =>
+    res.set("Netlify-CDN-Cache-Control", "public, s-maxage=60").json({ data });
+
+  app.get("/api/settings", async (_req, res) =>
+    sendPublicContent(res, await getSettings(db)),
+  );
   app.get("/api/projects", async (req, res) => {
     const clauses = [];
     const values = [];
@@ -464,14 +436,14 @@ export function createApp(db, options = {}) {
         `SELECT * FROM projects ${where} ORDER BY sort_order, created_at DESC LIMIT ? OFFSET ?`,
       )
       .all(...values, limit, offset);
-    res.json({ data: rows.map(projectJson) });
+    sendPublicContent(res, rows.map(projectJson));
   });
   app.get("/api/projects/:slug", async (req, res) => {
     const item = projectJson(
       await db.prepare("SELECT * FROM projects WHERE slug = ?").get(req.params.slug),
     );
     item
-      ? res.json({ data: item })
+      ? sendPublicContent(res, item)
       : res
           .status(404)
           .json({ error: { code: "NOT_FOUND", message: "Project not found" } });
@@ -484,7 +456,7 @@ export function createApp(db, options = {}) {
         "SELECT * FROM posts WHERE published = 1 ORDER BY published_at DESC LIMIT ? OFFSET ?",
       )
       .all(limit, offset);
-    res.json({ data: rows.map(postJson) });
+    sendPublicContent(res, rows.map(postJson));
   });
   app.get("/api/posts/:slug", async (req, res) => {
     const item = postJson(
@@ -493,7 +465,7 @@ export function createApp(db, options = {}) {
         .get(req.params.slug),
     );
     item
-      ? res.json({ data: item })
+      ? sendPublicContent(res, item)
       : res
           .status(404)
           .json({ error: { code: "NOT_FOUND", message: "Post not found" } });
@@ -643,7 +615,6 @@ export function createApp(db, options = {}) {
         .prepare("SELECT * FROM projects WHERE id = ?")
         .get(result.lastInsertRowid),
     );
-    await markContentUpdated();
     res.status(201).json({ data: project });
   });
   admin.put("/projects/:id", requireCsrf, async (req, res) => {
@@ -682,7 +653,6 @@ export function createApp(db, options = {}) {
     const project = projectJson(
       await db.prepare("SELECT * FROM projects WHERE id = ?").get(req.params.id),
     );
-    await markContentUpdated();
     res.json({ data: project });
   });
   admin.delete("/projects/:id", requireCsrf, async (req, res) => {
@@ -693,7 +663,6 @@ export function createApp(db, options = {}) {
       return res
         .status(404)
         .json({ error: { code: "NOT_FOUND", message: "Project not found" } });
-    await markContentUpdated();
     res.json({ data: { deleted: true } });
   });
 
@@ -737,7 +706,6 @@ export function createApp(db, options = {}) {
         .prepare("SELECT * FROM posts WHERE id = ?")
         .get(result.lastInsertRowid),
     );
-    await markContentUpdated();
     res.status(201).json({ data: post });
   });
   admin.put("/posts/:id", requireCsrf, async (req, res) => {
@@ -775,7 +743,6 @@ export function createApp(db, options = {}) {
     const post = postJson(
       await db.prepare("SELECT * FROM posts WHERE id = ?").get(req.params.id),
     );
-    await markContentUpdated();
     res.json({ data: post });
   });
   admin.delete("/posts/:id", requireCsrf, async (req, res) => {
@@ -786,7 +753,6 @@ export function createApp(db, options = {}) {
       return res
         .status(404)
         .json({ error: { code: "NOT_FOUND", message: "Post not found" } });
-    await markContentUpdated();
     res.json({ data: { deleted: true } });
   });
 
@@ -807,7 +773,6 @@ export function createApp(db, options = {}) {
       db,
       sanitizeSettings(req.body || {}, await getSettings(db)),
     );
-    await markContentUpdated();
     res.json({ data: settings });
   });
   admin.get("/messages", async (_req, res) =>
