@@ -29,7 +29,11 @@ export async function adminApi(path, csrfToken, options = {}) {
   if (csrfToken && !['GET', 'HEAD'].includes(method)) headers.set('X-CSRF-Token', csrfToken)
   const data = await api(`/api/admin${path}`, { ...options, headers })
   if (!['GET', 'HEAD'].includes(method) && /^\/(projects|posts|settings)(\/|$)/.test(path)) {
-    localStorage.setItem('site-content-updated', String(Date.now()))
+    const revision = String(Date.now())
+    if (path === '/settings' || path.startsWith('/settings/')) {
+      localStorage.setItem('site-settings-updated', revision)
+    }
+    localStorage.setItem('site-content-updated', revision)
   }
   return data
 }

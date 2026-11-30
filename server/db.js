@@ -45,6 +45,16 @@ export function migrate(db) {
     CREATE INDEX IF NOT EXISTS projects_sort_idx ON projects(sort_order, created_at);
     CREATE INDEX IF NOT EXISTS posts_publish_idx ON posts(published, published_at);
   `)
+  const projectColumns = db.pragma('table_info(projects)').map((column) => column.name)
+  if (!projectColumns.includes('campaign_highlight')) {
+    db.exec('ALTER TABLE projects ADD COLUMN campaign_highlight INTEGER NOT NULL DEFAULT 0')
+  }
+  if (!projectColumns.includes('duration')) {
+    db.exec("ALTER TABLE projects ADD COLUMN duration TEXT NOT NULL DEFAULT ''")
+  }
+  if (!projectColumns.includes('external_video_url')) {
+    db.exec("ALTER TABLE projects ADD COLUMN external_video_url TEXT NOT NULL DEFAULT ''")
+  }
   const insert = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)')
   const transaction = db.transaction(() => {
     for (const [key, value] of Object.entries(defaultSettings)) insert.run(key, JSON.stringify(value))

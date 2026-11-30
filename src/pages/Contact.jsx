@@ -1,3 +1,4 @@
+import { copySize } from '../site-copy'
 import { useState } from 'react'
 import { api } from '../api'
 import { useSite } from '../SiteContext'
@@ -24,7 +25,7 @@ export default function Contact() {
     try { await api('/api/contact', { method: 'POST', body: form }); setState('sent'); setForm(initial) }
     catch (error) { setErrors(error.fields || {}); setNotice(error.message); setState('idle') }
   }
-  return <section className="contact-page"><div className="contact-intro"><small className="section-label">Contact</small><h1>{settings.contactHeadline}</h1><p>{settings.contactIntro}</p><a href={`mailto:${settings.contactEmail}`}>{settings.contactEmail}</a></div>
+  return <section className="contact-page"><div className="contact-intro"><small className="section-label" style={copySize(settings, "contactLabel")}>{settings.contactLabel}</small><h1 style={copySize(settings, "contactHeadline")}>{settings.contactHeadline}</h1><p style={copySize(settings, "contactIntro")}>{settings.contactIntro}</p><a href={`mailto:${settings.contactEmail}`} style={copySize(settings, "contactEmail")}>{settings.contactEmail}</a></div>
     {state === 'sent' ? <div className="contact-success"><span>Message received</span><h2>Thanks for reaching out.</h2><p>Your note is now in the Studio inbox. Expect a reply using the email you provided.</p><button className="button-link" onClick={() => setState('idle')}>Send another message ↗</button></div> : <form className="contact-form" onSubmit={submit} noValidate>
       {notice && <div className="form-error" role="alert">{notice}</div>}
       <label><span>Your name</span><input value={form.name} onChange={(e) => update('name', e.target.value)} autoComplete="name" required />{errors.name && <em>{errors.name}</em>}</label>

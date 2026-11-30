@@ -1,7 +1,7 @@
 import readline from 'node:readline/promises'
 import { stdin, stdout } from 'node:process'
 import bcrypt from 'bcrypt'
-import { openDatabase } from './db.js'
+import { openAppDatabase } from './app-db.js'
 
 let email
 let password
@@ -25,10 +25,10 @@ if (stdin.isTTY) {
 if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('Enter a valid email address')
 if (password.length < 12) throw new Error('Password must be at least 12 characters')
 
-const db = openDatabase()
+const db = await openAppDatabase()
 const passwordHash = await bcrypt.hash(password, 12)
-db.prepare(`INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)
+await db.prepare(`INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)
   ON CONFLICT(email) DO UPDATE SET password_hash = excluded.password_hash`).run(email, passwordHash, new Date().toISOString())
-db.prepare('DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = ?)').run(email)
-db.close()
+await db.prepare('DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = ?)').run(email)
+await db.close()
 console.log(`Admin ready: ${email}`)

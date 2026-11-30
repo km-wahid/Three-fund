@@ -1,3 +1,6 @@
+import { extraSiteCopy, typographyFields } from "../shared/site-copy.js";
+import { defaultHeroLabels, heroLabelMinSize, heroLabelMaxSize, heroLabelMaxLength } from "../shared/hero-labels.js";
+import { archiveCategories, archiveCategoriesFor, archiveCategory, legacyCategories } from "../shared/media-archives.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -6,10 +9,11 @@ import rateLimit from "express-rate-limit";
 import multer from "multer";
 import sharp from "sharp";
 import bcrypt from "bcrypt";
-import { categories, defaultSettings, fonts } from "./defaults.js";
+import { defaultSettings, fonts } from "./defaults.js";
 import { config as defaultConfig } from "./config.js";
-import { getSettings, saveSettings } from "./settings-db.js";
+import { archiveTaxonomyKey, getArchiveTaxonomy, getSettings, saveSettings } from "./settings-db.js";
 import { extractYouTubeId, youtubeThumbnail } from "./youtube.js";
+import { optimizeImage } from "./optimize-image.js";
 import { sitemapXml } from "./seo.js";
 
 const now = () => new Date().toISOString();
@@ -47,7 +51,7 @@ async function uniqueSlug(db, table, title, excludeId) {
   const query = db.prepare(`SELECT id FROM ${table} WHERE slug = ?`);
   while (true) {
     const found = await query.get(slug);
-    if (!found || found.id === Number(excludeId)) return slug;
+    if (!found || String(found.id) === String(excludeId)) return slug;
     slug = `${base}-${index++}`;
   }
 }
@@ -68,14 +72,17 @@ function projectJson(row) {
     id: row.id,
     title: row.title,
     slug: row.slug,
-    category: row.category,
+    category: archiveCategory(row.category),
     youtubeId: row.youtube_id,
+    externalVideoUrl: row.external_video_url || "",
     customThumbnail: row.custom_thumbnail || "",
-    thumbnailUrl: row.custom_thumbnail || youtubeThumbnail(row.youtube_id),
+    thumbnailUrl: row.custom_thumbnail || (row.youtube_id ? youtubeThumbnail(row.youtube_id) : "/cinema-camera-hero-640.webp"),
     description: row.description,
     tools: JSON.parse(row.tools || "[]"),
     credits: row.credits,
     featured: bool(row.featured),
+    campaignHighlight: bool(row.campaign_highlight),
+    duration: row.duration || "",
     sortOrder: row.sort_order,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -109,18 +116,36 @@ function messageJson(row) {
   };
 }
 
-function validateProject(input) {
+function validateProject(input, taxonomy) {
   const errors = {};
   const title = cleanText(input.title, 120);
-  const category = cleanText(input.category, 40);
+  const category = archiveCategory(cleanText(input.category, 40));
   let youtubeId = "";
+  let externalVideoUrl = "";
   if (!title) errors.title = "Title is required";
-  if (!categories.includes(category))
+  if (!archiveCategories(taxonomy).includes(category))
     errors.category = "Choose a valid category";
+  const videoField = Object.hasOwn(input, "videoUrl") ? "videoUrl" : "youtubeUrl";
+  const videoInput = input[videoField];
   try {
-    youtubeId = extractYouTubeId(input.youtubeUrl);
+    if (videoInput != null && (typeof videoInput !== "string" || videoInput.trim())) {
+      if (videoField === "youtubeUrl") {
+        youtubeId = extractYouTubeId(videoInput);
+      } else {
+        if (typeof videoInput !== "string" || videoInput.length > 2048)
+          throw new Error("Enter a valid video URL");
+        const url = new URL(videoInput.trim());
+        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password)
+          throw new Error("Use an HTTP or HTTPS video URL without credentials");
+        if (/^(?:[^.]+\.)*(?:youtube\.com|youtu\.be|youtube-nocookie\.com)$/i.test(url.hostname)) {
+          youtubeId = extractYouTubeId(url.href);
+        } else {
+          externalVideoUrl = url.href;
+        }
+      }
+    }
   } catch (error) {
-    errors.youtubeUrl = error.message;
+    errors[videoField] = error instanceof TypeError ? "Enter a valid video URL" : error.message;
   }
   const tools = Array.isArray(input.tools)
     ? input.tools
@@ -132,20 +157,30 @@ function validateProject(input) {
         .map((tool) => tool.trim())
         .filter(Boolean)
         .slice(0, 20);
+  const duration = cleanText(input.duration, 20);
+  if (duration && !/^(?:\d+:)?\d+:[0-5]\d$/.test(duration))
+    errors.duration = "Use a duration like 01:30";
   const customThumbnail = cleanText(input.customThumbnail, 300);
   if (customThumbnail && !assetPattern.test(customThumbnail))
     errors.customThumbnail = "Upload the thumbnail through Studio Admin";
+  if (!youtubeId && !externalVideoUrl && !customThumbnail && !errors[videoField]) {
+    errors[videoField] = "Add a video link or upload a project image";
+    errors.customThumbnail = errors[videoField];
+  }
   return {
     errors,
     value: {
       title,
       category,
       youtubeId,
+      externalVideoUrl,
       customThumbnail,
       description: cleanText(input.description, 10000),
       tools,
       credits: cleanText(input.credits, 3000),
       featured: input.featured ? 1 : 0,
+      campaignHighlight: input.campaignHighlight ? 1 : 0,
+      duration,
       sortOrder: Number.isFinite(Number(input.sortOrder))
         ? Math.trunc(Number(input.sortOrder))
         : 0,
@@ -168,7 +203,9 @@ function validatePost(input) {
   return { errors, value };
 }
 
-function validateSettings(input) {
+const appearanceOverrides = ["headerColor", "footerColor", "iconColor"];
+
+function validateSettings(input, current) {
   const errors = {};
   if (
     "contactEmail" in input &&
@@ -178,6 +215,23 @@ function validateSettings(input) {
   for (const key of ["accentColor", "backgroundColor", "textColor"])
     if (key in input && !colorPattern.test(input[key]))
       errors[key] = "Choose a valid six-digit color";
+  for (const key of appearanceOverrides)
+    if (key in input && input[key] !== "" && (typeof input[key] !== "string" || !colorPattern.test(input[key])))
+      errors[key] = "Choose a valid six-digit color or leave blank";
+  if ("heroLabels" in input && (
+    !Array.isArray(input.heroLabels) ||
+    input.heroLabels.length > defaultHeroLabels.length ||
+    input.heroLabels.some((label) => typeof label !== "string" || label.trim().length > heroLabelMaxLength)
+  )) errors.heroLabels = `Use up to three labels of ${heroLabelMaxLength} characters each`;
+  if ("heroLabelSize" in input && (
+    !Number.isInteger(input.heroLabelSize) ||
+    input.heroLabelSize < heroLabelMinSize ||
+    input.heroLabelSize > heroLabelMaxSize
+  )) errors.heroLabelSize = `Choose a size from ${heroLabelMinSize} to ${heroLabelMaxSize} px`;
+  if ("textSizes" in input && (!input.textSizes || typeof input.textSizes !== "object" ||
+    Array.isArray(input.textSizes) || Object.entries(input.textSizes).some(([key, size]) =>
+      !Object.hasOwn(typographyFields, key) || !Number.isInteger(size) || size < 12 || size > 120
+    ))) errors.textSizes = "Choose text sizes from 12 to 120 px";
   if ("font" in input && !fonts.includes(input.font))
     errors.font = "Choose an available font";
   if (
@@ -193,6 +247,18 @@ function validateSettings(input) {
     input.collageImages.some((value) => !assetPattern.test(value))
   )
     errors.collageImages = "Collage images must be Studio uploads";
+  if ("archiveCovers" in input) {
+    const covers = input.archiveCovers;
+    if (!covers || typeof covers !== "object" || Array.isArray(covers)) {
+      errors.archiveCovers = "Choose a cover image for each archive category";
+    } else {
+      for (const group of Object.keys(current.archiveTaxonomy)) {
+        const cover = covers[group];
+        if (cover !== undefined && (typeof cover !== "string" || (cover && !assetPattern.test(cover))))
+          errors[`archiveCovers.${group}`] = "Upload this cover through Studio Admin";
+      }
+    }
+  }
   if (input.socialLinks && typeof input.socialLinks === "object") {
     for (const key of ["facebook", "instagram", "linkedin", "youtube"])
       if (input.socialLinks[key] && !safeHttpUrl(input.socialLinks[key]))
@@ -206,6 +272,7 @@ function validateSettings(input) {
 function sanitizeSettings(input, current) {
   const value = { ...current };
   const textFields = [
+    ...Object.keys(extraSiteCopy),
     "siteName",
     "logo",
     "favicon",
@@ -238,6 +305,12 @@ function sanitizeSettings(input, current) {
   for (const key of ["accentColor", "backgroundColor", "textColor"]) {
     if (key in input && colorPattern.test(input[key])) value[key] = input[key];
   }
+  for (const key of appearanceOverrides)
+    if (key in input) value[key] = input[key];
+  if ("heroLabels" in input)
+    value.heroLabels = input.heroLabels.map((label) => cleanText(label, heroLabelMaxLength));
+  if ("heroLabelSize" in input) value.heroLabelSize = input.heroLabelSize;
+  if ("textSizes" in input) value.textSizes = input.textSizes;
   if (fonts.includes(input.font)) value.font = input.font;
   if (["solid", "gradient", "spotlight", "grid", "collage"].includes(input.backgroundMode))
     value.backgroundMode = input.backgroundMode;
@@ -253,6 +326,10 @@ function sanitizeSettings(input, current) {
       .map((item) => cleanText(item, 100))
       .filter(Boolean)
       .slice(0, 20);
+  if (input.archiveCovers)
+    value.archiveCovers = Object.fromEntries(Object.keys(current.archiveTaxonomy).map((group) => [
+      group, input.archiveCovers[group] ?? current.archiveCovers?.[group] ?? "",
+    ]));
   if (input.socialLinks && typeof input.socialLinks === "object") {
     value.socialLinks = Object.fromEntries(
       ["facebook", "instagram", "linkedin", "youtube"].map((key) => [
@@ -305,7 +382,8 @@ export function createApp(db, options = {}) {
       if (!/^[a-f0-9-]+\.webp$/i.test(req.params.filename)) return res.sendStatus(404);
       const image = await options.blobStore.get(req.params.filename, { type: "arrayBuffer" });
       if (!image) return res.sendStatus(404);
-      res.set({ "Content-Type": "image/webp", "Cache-Control": "public, max-age=31536000, immutable" });
+      res.set({ "Content-Type": "image/webp", "Cache-Control": config.vercel ? "public, max-age=300" : "public, max-age=31536000, immutable" });
+      if (config.vercel) res.set("Vercel-CDN-Cache-Control", "public, s-maxage=3600");
       res.send(Buffer.from(image));
     });
   } else {
@@ -330,9 +408,11 @@ export function createApp(db, options = {}) {
         `User-agent: *\nDisallow: /studio-admin\nSitemap: ${publicBase(req)}/sitemap.xml\n`,
       ),
   );
-  app.get("/sitemap.xml", async (req, res) =>
-    res.type("application/xml").send(await sitemapXml(db, publicBase(req))),
-  );
+  app.get("/sitemap.xml", async (req, res) => {
+    const sitemap = await sitemapXml(db, publicBase(req));
+    if (config.vercel) res.set("Vercel-CDN-Cache-Control", "public, s-maxage=60");
+    res.type("application/xml").send(sitemap);
+  });
 
   const allowedOrigin = (req) => {
     const origin = req.get("origin");
@@ -381,7 +461,7 @@ export function createApp(db, options = {}) {
     if (session) req.session = session;
     next();
   }
-  app.use(readSession);
+  app.use("/api/admin", readSession);
   app.use("/api", (_req, res, next) => {
     res.set("Cache-Control", "no-store");
     next();
@@ -414,47 +494,24 @@ export function createApp(db, options = {}) {
   };
 
   app.get("/api/health", (_req, res) => res.json({ data: { ok: true } }));
-  const updateStreams = new Set();
-  app.get("/api/updates", (req, res) => {
-    res.set({
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-store",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no",
-    });
-    res.flushHeaders();
-    res.write("event: ready\ndata: connected\n\n");
-    updateStreams.add(res);
-    const heartbeat = setInterval(() => res.write(": keep-alive\n\n"), 25000);
-    req.on("close", () => {
-      clearInterval(heartbeat);
-      updateStreams.delete(res);
-    });
-  });
-  const publishUpdate = () => {
-    const message = `data: ${Date.now()}\n\n`;
-    for (const stream of updateStreams) stream.write(message);
-  };
-  const markContentUpdated = async () => {
-    await db.prepare(`INSERT INTO settings (key, value) VALUES (?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(
-      "contentRevision",
-      JSON.stringify(crypto.randomUUID()),
-    );
-    publishUpdate();
-  };
-  app.get("/api/content-version", async (_req, res) => {
-    const row = await db.prepare("SELECT value FROM settings WHERE key = ?").get("contentRevision");
-    res.json({ data: row ? JSON.parse(row.value) : "0" });
-  });
-  app.get("/api/settings", async (_req, res) => res.json({ data: await getSettings(db) }));
+  const sendPublicContent = (res, data) =>
+    res.set(config.vercel ? "Vercel-CDN-Cache-Control" : "Netlify-CDN-Cache-Control", "public, s-maxage=60").json({ data });
+
+  app.get("/api/settings", async (_req, res) =>
+    sendPublicContent(res, await getSettings(db)),
+  );
   app.get("/api/projects", async (req, res) => {
     const clauses = [];
     const values = [];
-    if (categories.includes(req.query.category)) {
-      clauses.push("category = ?");
-      values.push(req.query.category);
+    if (typeof req.query.category === "string") {
+      const taxonomy = await getArchiveTaxonomy(db);
+      if (archiveCategories(taxonomy).includes(archiveCategory(req.query.category))) {
+        const matches = archiveCategoriesFor(req.query.category, taxonomy);
+        clauses.push(`category IN (${matches.map(() => "?").join(", ")})`);
+        values.push(...matches);
+      }
     }
+    if (req.query.campaign === "true") clauses.push("campaign_highlight = 1");
     if (req.query.featured === "true") clauses.push("featured = 1");
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 100));
     const offset = Math.max(0, Number(req.query.offset) || 0);
@@ -464,14 +521,14 @@ export function createApp(db, options = {}) {
         `SELECT * FROM projects ${where} ORDER BY sort_order, created_at DESC LIMIT ? OFFSET ?`,
       )
       .all(...values, limit, offset);
-    res.json({ data: rows.map(projectJson) });
+    sendPublicContent(res, rows.map(projectJson));
   });
   app.get("/api/projects/:slug", async (req, res) => {
     const item = projectJson(
       await db.prepare("SELECT * FROM projects WHERE slug = ?").get(req.params.slug),
     );
     item
-      ? res.json({ data: item })
+      ? sendPublicContent(res, item)
       : res
           .status(404)
           .json({ error: { code: "NOT_FOUND", message: "Project not found" } });
@@ -484,7 +541,7 @@ export function createApp(db, options = {}) {
         "SELECT * FROM posts WHERE published = 1 ORDER BY published_at DESC LIMIT ? OFFSET ?",
       )
       .all(limit, offset);
-    res.json({ data: rows.map(postJson) });
+    sendPublicContent(res, rows.map(postJson));
   });
   app.get("/api/posts/:slug", async (req, res) => {
     const item = postJson(
@@ -493,7 +550,7 @@ export function createApp(db, options = {}) {
         .get(req.params.slug),
     );
     item
-      ? res.json({ data: item })
+      ? sendPublicContent(res, item)
       : res
           .status(404)
           .json({ error: { code: "NOT_FOUND", message: "Post not found" } });
@@ -605,7 +662,7 @@ export function createApp(db, options = {}) {
     }),
   );
   admin.post("/projects", requireCsrf, async (req, res) => {
-    const { errors, value } = validateProject(req.body || {});
+    const { errors, value } = validateProject(req.body || {}, await getArchiveTaxonomy(db));
     if (Object.keys(errors).length)
       return res
         .status(422)
@@ -621,19 +678,22 @@ export function createApp(db, options = {}) {
     const result = await db
       .prepare(
         `INSERT INTO projects
-      (title, slug, category, youtube_id, custom_thumbnail, description, tools, credits, featured, sort_order, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (title, slug, category, youtube_id, external_video_url, custom_thumbnail, description, tools, credits, featured, campaign_highlight, duration, sort_order, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         value.title,
         slug,
         value.category,
         value.youtubeId,
+        value.externalVideoUrl,
         value.customThumbnail || null,
         value.description,
         JSON.stringify(value.tools),
         value.credits,
         value.featured,
+        value.campaignHighlight,
+        value.duration,
         value.sortOrder,
         stamp,
         stamp,
@@ -643,7 +703,6 @@ export function createApp(db, options = {}) {
         .prepare("SELECT * FROM projects WHERE id = ?")
         .get(result.lastInsertRowid),
     );
-    await markContentUpdated();
     res.status(201).json({ data: project });
   });
   admin.put("/projects/:id", requireCsrf, async (req, res) => {
@@ -651,7 +710,7 @@ export function createApp(db, options = {}) {
       return res
         .status(404)
         .json({ error: { code: "NOT_FOUND", message: "Project not found" } });
-    const { errors, value } = validateProject(req.body || {});
+    const { errors, value } = validateProject(req.body || {}, await getArchiveTaxonomy(db));
     if (Object.keys(errors).length)
       return res
         .status(422)
@@ -664,17 +723,20 @@ export function createApp(db, options = {}) {
         });
     const slug = await uniqueSlug(db, "projects", value.title, req.params.id);
     await db.prepare(
-      `UPDATE projects SET title=?, slug=?, category=?, youtube_id=?, custom_thumbnail=?, description=?, tools=?, credits=?, featured=?, sort_order=?, updated_at=? WHERE id=?`,
+      `UPDATE projects SET title=?, slug=?, category=?, youtube_id=?, external_video_url=?, custom_thumbnail=?, description=?, tools=?, credits=?, featured=?, campaign_highlight=?, duration=?, sort_order=?, updated_at=? WHERE id=?`,
     ).run(
       value.title,
       slug,
       value.category,
       value.youtubeId,
+      value.externalVideoUrl,
       value.customThumbnail || null,
       value.description,
       JSON.stringify(value.tools),
       value.credits,
       value.featured,
+      value.campaignHighlight,
+      value.duration,
       value.sortOrder,
       now(),
       req.params.id,
@@ -682,7 +744,6 @@ export function createApp(db, options = {}) {
     const project = projectJson(
       await db.prepare("SELECT * FROM projects WHERE id = ?").get(req.params.id),
     );
-    await markContentUpdated();
     res.json({ data: project });
   });
   admin.delete("/projects/:id", requireCsrf, async (req, res) => {
@@ -693,7 +754,6 @@ export function createApp(db, options = {}) {
       return res
         .status(404)
         .json({ error: { code: "NOT_FOUND", message: "Project not found" } });
-    await markContentUpdated();
     res.json({ data: { deleted: true } });
   });
 
@@ -737,7 +797,6 @@ export function createApp(db, options = {}) {
         .prepare("SELECT * FROM posts WHERE id = ?")
         .get(result.lastInsertRowid),
     );
-    await markContentUpdated();
     res.status(201).json({ data: post });
   });
   admin.put("/posts/:id", requireCsrf, async (req, res) => {
@@ -775,7 +834,6 @@ export function createApp(db, options = {}) {
     const post = postJson(
       await db.prepare("SELECT * FROM posts WHERE id = ?").get(req.params.id),
     );
-    await markContentUpdated();
     res.json({ data: post });
   });
   admin.delete("/posts/:id", requireCsrf, async (req, res) => {
@@ -786,13 +844,80 @@ export function createApp(db, options = {}) {
       return res
         .status(404)
         .json({ error: { code: "NOT_FOUND", message: "Post not found" } });
-    await markContentUpdated();
     res.json({ data: { deleted: true } });
   });
 
   admin.get("/settings", async (_req, res) => res.json({ data: await getSettings(db) }));
+  async function changeArchiveCategory(req, res) {
+    const revision = await db.prepare("SELECT value FROM settings WHERE key = ?").get(archiveTaxonomyKey);
+    const { archiveTaxonomy: taxonomy, archiveCovers } = await getSettings(db);
+    const covers = { ...archiveCovers };
+    const current = req.params.name;
+    const deleting = req.method === "DELETE";
+    const name = deleting ? "" : cleanText(req.body?.name).replace(/\s+/g, " ");
+    const group = current && Object.keys(taxonomy).find((key) => key === current || taxonomy[key].includes(current));
+    const fail = (status, code, message) => res.status(status).json({ error: { code, message } });
+    if (current && !group) return fail(404, "NOT_FOUND", "Category not found.");
+    const parent = group ? (current === group ? "" : group) : cleanText(req.body?.parent);
+    const reserved = [...archiveCategories(taxonomy).filter((label) => label !== current),
+      ...Object.keys(legacyCategories), "All", "All work", "Campaign Highlights", "__proto__", "constructor", "prototype"];
+    if (!deleting && (!name || name.length > 40 ||
+        reserved.some((label) => label.toLowerCase() === name.toLowerCase()) ||
+        (parent && !Object.hasOwn(taxonomy, parent)))) {
+      return fail(422, "VALIDATION", "Use a unique name of up to 40 characters and an existing parent category.");
+    }
+
+    const statements = [];
+    if (current) {
+      const aliases = [current, ...Object.keys(legacyCategories).filter((key) => legacyCategories[key] === current)];
+      const placeholders = aliases.map(() => "?").join(", ");
+      if (deleting) {
+        if (current === group && taxonomy[group].length)
+          return fail(409, "CONFLICT", "Delete the subcategories before deleting this category.");
+        const project = await db.prepare(`SELECT id FROM projects WHERE category IN (${placeholders}) LIMIT 1`).get(...aliases);
+        if (project) return fail(409, "CONFLICT", "Move the projects in this category to another category before deleting it.");
+      } else if (current !== name) {
+        statements.push([`UPDATE projects SET category = ?, updated_at = ? WHERE category IN (${placeholders})`, name, now(), ...aliases]);
+      }
+    }
+
+    let updated = taxonomy;
+    if (parent) {
+      const children = taxonomy[parent];
+      updated[parent] = deleting ? children.filter((child) => child !== current) :
+        current ? children.map((child) => child === current ? name : child) : [...children, name];
+    } else if (current) {
+      updated = Object.fromEntries(Object.entries(taxonomy)
+        .filter(([key]) => !deleting || key !== current)
+        .map(([key, children]) => [key === current ? name : key, children]));
+      if (current !== name && Object.hasOwn(covers, current)) {
+        if (!deleting) covers[name] = covers[current];
+        delete covers[current];
+      }
+    } else updated[name] = [];
+
+    const taxonomyValue = JSON.stringify(updated);
+    const revisionWrite = revision
+      ? ["UPDATE settings SET value = ? WHERE key = ? AND value = ?", taxonomyValue, archiveTaxonomyKey, revision.value]
+      : ["INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", archiveTaxonomyKey, taxonomyValue];
+    statements.push(["INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+      "archiveCovers", JSON.stringify(covers)]);
+    const changed = db.writeBatch ? await db.writeBatch(revisionWrite, statements) : db.transaction(() => {
+      const [check, ...args] = revisionWrite;
+      if (!db.prepare(check).run(...args).changes) return false;
+      for (const [sql, ...values] of statements) db.prepare(sql).run(...values);
+      return true;
+    })();
+    if (!changed) return fail(409, "CONFLICT", "Categories changed in another session. Refresh and try again.");
+    res.status(current ? 200 : 201).json({ data: updated });
+  }
+
+  admin.post("/settings/archive-categories", requireCsrf, changeArchiveCategory);
+  admin.put("/settings/archive-categories/:name", requireCsrf, changeArchiveCategory);
+  admin.delete("/settings/archive-categories/:name", requireCsrf, changeArchiveCategory);
   admin.put("/settings", requireCsrf, async (req, res) => {
-    const errors = validateSettings(req.body || {});
+    const current = await getSettings(db);
+    const errors = validateSettings(req.body || {}, current);
     if (Object.keys(errors).length)
       return res
         .status(422)
@@ -805,9 +930,8 @@ export function createApp(db, options = {}) {
         });
     const settings = await saveSettings(
       db,
-      sanitizeSettings(req.body || {}, await getSettings(db)),
+      sanitizeSettings(req.body || {}, current),
     );
-    await markContentUpdated();
     res.json({ data: settings });
   });
   admin.get("/messages", async (_req, res) =>
@@ -843,9 +967,10 @@ export function createApp(db, options = {}) {
           .json({ error: { code: "NOT_FOUND", message: "Message not found" } });
   });
 
+  const uploadLimit = config.uploadLimit ?? 10 * 1024 * 1024;
   const upload = multer({
     storage: multer.memoryStorage(),
-    limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+    limits: { fileSize: uploadLimit, files: 1 },
   });
   admin.post(
     "/upload",
@@ -874,7 +999,7 @@ export function createApp(db, options = {}) {
               },
             });
         }
-        const image = sharp(req.file.buffer, { failOn: "warning" });
+        const image = sharp(req.file.buffer, { failOn: "warning", limitInputPixels: 40_000_000 });
         let metadata;
         try {
           metadata = await image.metadata();
@@ -902,22 +1027,11 @@ export function createApp(db, options = {}) {
             });
         }
         const filename = `${crypto.randomUUID()}.webp`;
-        const output = image
-          .rotate()
-          .resize({
-            width: 2400,
-            height: 2400,
-            fit: "inside",
-            withoutEnlargement: true,
-          })
-          .webp({ quality: 86 });
-        let info;
+        const { info, data } = await optimizeImage(image);
         if (options.blobStore) {
-          const result = await output.toBuffer({ resolveWithObject: true });
-          info = result.info;
-          await options.blobStore.set(filename, result.data, { metadata: { contentType: "image/webp" } });
+          await options.blobStore.set(filename, data, { metadata: { contentType: "image/webp" } });
         } else {
-          info = await output.toFile(path.join(config.uploadDir, filename));
+          await fs.promises.writeFile(path.join(config.uploadDir, filename), data);
         }
         res
           .status(201)
@@ -935,6 +1049,25 @@ export function createApp(db, options = {}) {
       }
     },
   );
+  if (options.blobStore?.delete && config.vercel) {
+    admin.delete("/uploads/:filename", requireCsrf, async (req, res) => {
+      const asset = `/uploads/${req.params.filename}`;
+      if (!assetPattern.test(asset)) return res.sendStatus(404);
+      const reference = await db.prepare(`
+        SELECT 1 FROM projects WHERE custom_thumbnail = ?
+        UNION ALL SELECT 1 FROM posts WHERE cover_image = ?
+        UNION ALL SELECT 1 FROM settings WHERE value LIKE ?
+        LIMIT 1
+      `).get(asset, asset, `%${JSON.stringify(asset)}%`);
+      if (reference) {
+        return res.status(409).json({
+          error: { code: "IMAGE_IN_USE", message: "Remove this image from its projects, posts, and settings before deleting it" },
+        });
+      }
+      await options.blobStore.delete(req.params.filename);
+      res.status(204).end();
+    });
+  }
   app.use("/api/admin", admin);
 
   app.use("/api", (_req, res) =>
@@ -952,7 +1085,7 @@ export function createApp(db, options = {}) {
         .json({
           error: {
             code: "FILE_TOO_LARGE",
-            message: "Images must be 10 MB or smaller",
+            message: `Images must be ${uploadLimit / (1024 * 1024)} MB or smaller`,
           },
         });
     if (error instanceof multer.MulterError)

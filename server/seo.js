@@ -17,7 +17,7 @@ export async function pageMeta(db, pathname, baseUrl) {
   if (pathname.startsWith('/studio-admin')) return { ...fallback, title: `Studio Admin — ${settings.siteName}`, robots: 'noindex, nofollow' }
   if (pathname === '/') return fallback
   if (pathname === '/about') return { ...fallback, title: `About — ${settings.siteName}`, description: summary(settings.aboutText), image: settings.aboutPhoto || settings.logo || '' }
-  if (pathname === '/portfolio') return { ...fallback, title: `Portfolio — ${settings.siteName}`, description: 'Selected video editing, documentary, and motion graphics projects.' }
+  if (pathname === '/portfolio') return { ...fallback, title: `Media Archives — ${settings.siteName}`, description: 'Explore video production, graphics design, motion graphics, AI creative work, and behind the scenes.' }
   if (pathname === '/blog') return { ...fallback, title: `Journal — ${settings.siteName}`, description: 'Notes on filmmaking, editing, process, and visual storytelling.' }
   if (pathname === '/contact') return { ...fallback, title: `Contact — ${settings.siteName}`, description: 'Start a conversation about your next film, edit, documentary, or motion project.' }
 
@@ -25,7 +25,7 @@ export async function pageMeta(db, pathname, baseUrl) {
   if (projectMatch) {
     const project = await db.prepare('SELECT * FROM projects WHERE slug = ?').get(decodeSlug(projectMatch[1]))
     if (!project) return notFound(fallback)
-    return { ...fallback, title: `${project.title} — ${settings.siteName}`, description: summary(project.description), image: absolute(project.custom_thumbnail || youtubeThumbnail(project.youtube_id), baseUrl), type: 'video.other' }
+    return { ...fallback, title: `${project.title} — ${settings.siteName}`, description: summary(project.description), image: absolute(project.custom_thumbnail || (project.youtube_id ? youtubeThumbnail(project.youtube_id) : "/cinema-camera-hero-640.webp"), baseUrl), type: project.youtube_id ? 'video.other' : 'website' }
   }
   const postMatch = pathname.match(/^\/blog\/([^/]+)$/)
   if (postMatch) {

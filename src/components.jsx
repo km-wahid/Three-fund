@@ -2,6 +2,7 @@ import { NavLink, Outlet, Navigate } from 'react-router-dom'
 import { useEffect, useState } from 'react'
 import { adminApi } from './api'
 import { useAuth } from './AuthContext'
+import { WanderingEyes } from './WanderingEyes'
 
 const nav = [
   ['/', 'Overview'], ['/projects', 'Projects'], ['/posts', 'Blog'], ['/settings', 'Site settings'], ['/messages', 'Messages'],
@@ -9,7 +10,7 @@ const nav = [
 
 export function ProtectedRoute() {
   const { session } = useAuth()
-  if (!session) return <div className="center-screen"><span className="loader" />Checking session…</div>
+  if (!session) return <div className="center-screen"><WanderingEyes label="Checking session…" /><span aria-hidden="true">Checking session…</span></div>
   return session.authenticated ? <Outlet /> : <Navigate to="/studio-admin/login" replace />
 }
 
@@ -49,8 +50,36 @@ export function Field({ label, error, hint, children }) {
 export function Empty({ children }) { return <div className="empty">{children}</div> }
 export function Notice({ type = 'success', children }) { return children ? <div className={`notice ${type}`} role={type === 'error' ? 'alert' : 'status'} aria-live="polite"><span className="notice-flag" aria-hidden="true">{type === 'error' ? '!' : '✓'}</span><span>{children}</span></div> : null }
 
+const imageTypes = ['image/jpeg', 'image/png', 'image/webp']
+const maxUploadBytes = 4 * 1024 * 1024
+
+async function resizeLargeUpload(file) {
+  let bitmap
+  try {
+    bitmap = await createImageBitmap(file)
+  } catch {
+    throw new Error('This image could not be opened. Try another JPEG, PNG, or WebP.')
+  }
+  try {
+    const canvas = document.createElement('canvas')
+    const scale = Math.min(1, 2400 / Math.max(bitmap.width, bitmap.height))
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale))
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale))
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+    for (const quality of [0.9, 0.75, 0.6]) {
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', quality))
+      if (blob?.type === 'image/webp' && blob.size <= maxUploadBytes) return blob
+    }
+    throw new Error('This image is too large to upload. Resize it and try again.')
+  } finally {
+    bitmap.close()
+  }
+}
+
 export async function uploadImage(file, csrfToken) {
+  if (!imageTypes.includes(file.type)) throw new Error('Choose a JPEG, PNG, or WebP image.')
+  const image = file.size > maxUploadBytes ? await resizeLargeUpload(file) : file
   const body = new FormData()
-  body.append('image', file)
+  body.append('image', image, image === file ? file.name : 'image.webp')
   return adminApi('/upload', csrfToken, { method: 'POST', body })
 }
