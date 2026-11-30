@@ -23,7 +23,7 @@ export default function Projects() {
   }, [session.csrfToken])
   function edit(item) {
     setErrors({}); setNotice('')
-    setForm(item ? { ...item, videoUrl: item.youtubeId ? `https://youtu.be/${item.youtubeId}` : item.externalVideoUrl || '', tools: item.tools.join(', ') } : { ...blank })
+    setForm(item ? { ...item, videoUrl: item.youtubeId ? `https://youtu.be/${item.youtubeId}` : item.externalVideoUrl || '', tools: item.tools.join(', ') } : { ...blank, category: Object.keys(taxonomy)[0] || '' })
   }
   async function save(event) {
     event.preventDefault(); setBusy(true); setErrors({}); setNotice('')

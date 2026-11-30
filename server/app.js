@@ -1,3 +1,5 @@
+import { extraSiteCopy, typographyFields } from "../shared/site-copy.js";
+import { defaultHeroLabels, heroLabelMinSize, heroLabelMaxSize, heroLabelMaxLength } from "../shared/hero-labels.js";
 import { archiveCategories, archiveCategoriesFor, archiveCategory, legacyCategories } from "../shared/media-archives.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -9,8 +11,9 @@ import sharp from "sharp";
 import bcrypt from "bcrypt";
 import { defaultSettings, fonts } from "./defaults.js";
 import { config as defaultConfig } from "./config.js";
-import { archiveCategoryPrefix, getArchiveTaxonomy, getSettings, saveSettings } from "./settings-db.js";
+import { archiveTaxonomyKey, getArchiveTaxonomy, getSettings, saveSettings } from "./settings-db.js";
 import { extractYouTubeId, youtubeThumbnail } from "./youtube.js";
+import { optimizeImage } from "./optimize-image.js";
 import { sitemapXml } from "./seo.js";
 
 const now = () => new Date().toISOString();
@@ -48,7 +51,7 @@ async function uniqueSlug(db, table, title, excludeId) {
   const query = db.prepare(`SELECT id FROM ${table} WHERE slug = ?`);
   while (true) {
     const found = await query.get(slug);
-    if (!found || found.id === Number(excludeId)) return slug;
+    if (!found || String(found.id) === String(excludeId)) return slug;
     slug = `${base}-${index++}`;
   }
 }
@@ -200,6 +203,8 @@ function validatePost(input) {
   return { errors, value };
 }
 
+const appearanceOverrides = ["headerColor", "footerColor", "iconColor"];
+
 function validateSettings(input, current) {
   const errors = {};
   if (
@@ -210,6 +215,23 @@ function validateSettings(input, current) {
   for (const key of ["accentColor", "backgroundColor", "textColor"])
     if (key in input && !colorPattern.test(input[key]))
       errors[key] = "Choose a valid six-digit color";
+  for (const key of appearanceOverrides)
+    if (key in input && input[key] !== "" && (typeof input[key] !== "string" || !colorPattern.test(input[key])))
+      errors[key] = "Choose a valid six-digit color or leave blank";
+  if ("heroLabels" in input && (
+    !Array.isArray(input.heroLabels) ||
+    input.heroLabels.length > defaultHeroLabels.length ||
+    input.heroLabels.some((label) => typeof label !== "string" || label.trim().length > heroLabelMaxLength)
+  )) errors.heroLabels = `Use up to three labels of ${heroLabelMaxLength} characters each`;
+  if ("heroLabelSize" in input && (
+    !Number.isInteger(input.heroLabelSize) ||
+    input.heroLabelSize < heroLabelMinSize ||
+    input.heroLabelSize > heroLabelMaxSize
+  )) errors.heroLabelSize = `Choose a size from ${heroLabelMinSize} to ${heroLabelMaxSize} px`;
+  if ("textSizes" in input && (!input.textSizes || typeof input.textSizes !== "object" ||
+    Array.isArray(input.textSizes) || Object.entries(input.textSizes).some(([key, size]) =>
+      !Object.hasOwn(typographyFields, key) || !Number.isInteger(size) || size < 12 || size > 120
+    ))) errors.textSizes = "Choose text sizes from 12 to 120 px";
   if ("font" in input && !fonts.includes(input.font))
     errors.font = "Choose an available font";
   if (
@@ -250,6 +272,7 @@ function validateSettings(input, current) {
 function sanitizeSettings(input, current) {
   const value = { ...current };
   const textFields = [
+    ...Object.keys(extraSiteCopy),
     "siteName",
     "logo",
     "favicon",
@@ -282,6 +305,12 @@ function sanitizeSettings(input, current) {
   for (const key of ["accentColor", "backgroundColor", "textColor"]) {
     if (key in input && colorPattern.test(input[key])) value[key] = input[key];
   }
+  for (const key of appearanceOverrides)
+    if (key in input) value[key] = input[key];
+  if ("heroLabels" in input)
+    value.heroLabels = input.heroLabels.map((label) => cleanText(label, heroLabelMaxLength));
+  if ("heroLabelSize" in input) value.heroLabelSize = input.heroLabelSize;
+  if ("textSizes" in input) value.textSizes = input.textSizes;
   if (fonts.includes(input.font)) value.font = input.font;
   if (["solid", "gradient", "spotlight", "grid", "collage"].includes(input.backgroundMode))
     value.backgroundMode = input.backgroundMode;
@@ -353,7 +382,8 @@ export function createApp(db, options = {}) {
       if (!/^[a-f0-9-]+\.webp$/i.test(req.params.filename)) return res.sendStatus(404);
       const image = await options.blobStore.get(req.params.filename, { type: "arrayBuffer" });
       if (!image) return res.sendStatus(404);
-      res.set({ "Content-Type": "image/webp", "Cache-Control": "public, max-age=31536000, immutable" });
+      res.set({ "Content-Type": "image/webp", "Cache-Control": config.vercel ? "public, max-age=300" : "public, max-age=31536000, immutable" });
+      if (config.vercel) res.set("Vercel-CDN-Cache-Control", "public, s-maxage=3600");
       res.send(Buffer.from(image));
     });
   } else {
@@ -378,9 +408,11 @@ export function createApp(db, options = {}) {
         `User-agent: *\nDisallow: /studio-admin\nSitemap: ${publicBase(req)}/sitemap.xml\n`,
       ),
   );
-  app.get("/sitemap.xml", async (req, res) =>
-    res.type("application/xml").send(await sitemapXml(db, publicBase(req))),
-  );
+  app.get("/sitemap.xml", async (req, res) => {
+    const sitemap = await sitemapXml(db, publicBase(req));
+    if (config.vercel) res.set("Vercel-CDN-Cache-Control", "public, s-maxage=60");
+    res.type("application/xml").send(sitemap);
+  });
 
   const allowedOrigin = (req) => {
     const origin = req.get("origin");
@@ -429,7 +461,7 @@ export function createApp(db, options = {}) {
     if (session) req.session = session;
     next();
   }
-  app.use(readSession);
+  app.use("/api/admin", readSession);
   app.use("/api", (_req, res, next) => {
     res.set("Cache-Control", "no-store");
     next();
@@ -463,7 +495,7 @@ export function createApp(db, options = {}) {
 
   app.get("/api/health", (_req, res) => res.json({ data: { ok: true } }));
   const sendPublicContent = (res, data) =>
-    res.set("Netlify-CDN-Cache-Control", "public, s-maxage=60").json({ data });
+    res.set(config.vercel ? "Vercel-CDN-Cache-Control" : "Netlify-CDN-Cache-Control", "public, s-maxage=60").json({ data });
 
   app.get("/api/settings", async (_req, res) =>
     sendPublicContent(res, await getSettings(db)),
@@ -816,26 +848,73 @@ export function createApp(db, options = {}) {
   });
 
   admin.get("/settings", async (_req, res) => res.json({ data: await getSettings(db) }));
-  admin.post("/settings/archive-categories", requireCsrf, async (req, res) => {
-    const name = cleanText(req.body?.name).replace(/\s+/g, " ");
-    const parent = cleanText(req.body?.parent, 40);
-    const taxonomy = await getArchiveTaxonomy(db);
-    const key = name.toLowerCase();
-    const reserved = [...archiveCategories(taxonomy), ...Object.keys(legacyCategories), "All", "All work", "Campaign Highlights", "__proto__", "constructor", "prototype"];
-    if (!name || name.length > 40 || reserved.some((label) => label.toLowerCase() === key) ||
-        (parent && !Object.hasOwn(taxonomy, parent))) {
-      return res.status(422).json({
-        error: { code: "VALIDATION", message: "Use a unique name of up to 40 characters and an existing parent category." },
-      });
+  async function changeArchiveCategory(req, res) {
+    const revision = await db.prepare("SELECT value FROM settings WHERE key = ?").get(archiveTaxonomyKey);
+    const { archiveTaxonomy: taxonomy, archiveCovers } = await getSettings(db);
+    const covers = { ...archiveCovers };
+    const current = req.params.name;
+    const deleting = req.method === "DELETE";
+    const name = deleting ? "" : cleanText(req.body?.name).replace(/\s+/g, " ");
+    const group = current && Object.keys(taxonomy).find((key) => key === current || taxonomy[key].includes(current));
+    const fail = (status, code, message) => res.status(status).json({ error: { code, message } });
+    if (current && !group) return fail(404, "NOT_FOUND", "Category not found.");
+    const parent = group ? (current === group ? "" : group) : cleanText(req.body?.parent);
+    const reserved = [...archiveCategories(taxonomy).filter((label) => label !== current),
+      ...Object.keys(legacyCategories), "All", "All work", "Campaign Highlights", "__proto__", "constructor", "prototype"];
+    if (!deleting && (!name || name.length > 40 ||
+        reserved.some((label) => label.toLowerCase() === name.toLowerCase()) ||
+        (parent && !Object.hasOwn(taxonomy, parent)))) {
+      return fail(422, "VALIDATION", "Use a unique name of up to 40 characters and an existing parent category.");
     }
-    const { changes } = await db.prepare(
-      "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING",
-    ).run(archiveCategoryPrefix + key, JSON.stringify({ name, parent }));
-    if (!changes) {
-      return res.status(409).json({ error: { code: "CONFLICT", message: "This category name already exists." } });
+
+    const statements = [];
+    if (current) {
+      const aliases = [current, ...Object.keys(legacyCategories).filter((key) => legacyCategories[key] === current)];
+      const placeholders = aliases.map(() => "?").join(", ");
+      if (deleting) {
+        if (current === group && taxonomy[group].length)
+          return fail(409, "CONFLICT", "Delete the subcategories before deleting this category.");
+        const project = await db.prepare(`SELECT id FROM projects WHERE category IN (${placeholders}) LIMIT 1`).get(...aliases);
+        if (project) return fail(409, "CONFLICT", "Move the projects in this category to another category before deleting it.");
+      } else if (current !== name) {
+        statements.push([`UPDATE projects SET category = ?, updated_at = ? WHERE category IN (${placeholders})`, name, now(), ...aliases]);
+      }
     }
-    res.status(201).json({ data: await getArchiveTaxonomy(db) });
-  });
+
+    let updated = taxonomy;
+    if (parent) {
+      const children = taxonomy[parent];
+      updated[parent] = deleting ? children.filter((child) => child !== current) :
+        current ? children.map((child) => child === current ? name : child) : [...children, name];
+    } else if (current) {
+      updated = Object.fromEntries(Object.entries(taxonomy)
+        .filter(([key]) => !deleting || key !== current)
+        .map(([key, children]) => [key === current ? name : key, children]));
+      if (current !== name && Object.hasOwn(covers, current)) {
+        if (!deleting) covers[name] = covers[current];
+        delete covers[current];
+      }
+    } else updated[name] = [];
+
+    const taxonomyValue = JSON.stringify(updated);
+    const revisionWrite = revision
+      ? ["UPDATE settings SET value = ? WHERE key = ? AND value = ?", taxonomyValue, archiveTaxonomyKey, revision.value]
+      : ["INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", archiveTaxonomyKey, taxonomyValue];
+    statements.push(["INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+      "archiveCovers", JSON.stringify(covers)]);
+    const changed = db.writeBatch ? await db.writeBatch(revisionWrite, statements) : db.transaction(() => {
+      const [check, ...args] = revisionWrite;
+      if (!db.prepare(check).run(...args).changes) return false;
+      for (const [sql, ...values] of statements) db.prepare(sql).run(...values);
+      return true;
+    })();
+    if (!changed) return fail(409, "CONFLICT", "Categories changed in another session. Refresh and try again.");
+    res.status(current ? 200 : 201).json({ data: updated });
+  }
+
+  admin.post("/settings/archive-categories", requireCsrf, changeArchiveCategory);
+  admin.put("/settings/archive-categories/:name", requireCsrf, changeArchiveCategory);
+  admin.delete("/settings/archive-categories/:name", requireCsrf, changeArchiveCategory);
   admin.put("/settings", requireCsrf, async (req, res) => {
     const current = await getSettings(db);
     const errors = validateSettings(req.body || {}, current);
@@ -888,9 +967,10 @@ export function createApp(db, options = {}) {
           .json({ error: { code: "NOT_FOUND", message: "Message not found" } });
   });
 
+  const uploadLimit = config.uploadLimit ?? 10 * 1024 * 1024;
   const upload = multer({
     storage: multer.memoryStorage(),
-    limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+    limits: { fileSize: uploadLimit, files: 1 },
   });
   admin.post(
     "/upload",
@@ -919,7 +999,7 @@ export function createApp(db, options = {}) {
               },
             });
         }
-        const image = sharp(req.file.buffer, { failOn: "warning" });
+        const image = sharp(req.file.buffer, { failOn: "warning", limitInputPixels: 40_000_000 });
         let metadata;
         try {
           metadata = await image.metadata();
@@ -947,22 +1027,11 @@ export function createApp(db, options = {}) {
             });
         }
         const filename = `${crypto.randomUUID()}.webp`;
-        const output = image
-          .rotate()
-          .resize({
-            width: 2400,
-            height: 2400,
-            fit: "inside",
-            withoutEnlargement: true,
-          })
-          .webp({ quality: 86 });
-        let info;
+        const { info, data } = await optimizeImage(image);
         if (options.blobStore) {
-          const result = await output.toBuffer({ resolveWithObject: true });
-          info = result.info;
-          await options.blobStore.set(filename, result.data, { metadata: { contentType: "image/webp" } });
+          await options.blobStore.set(filename, data, { metadata: { contentType: "image/webp" } });
         } else {
-          info = await output.toFile(path.join(config.uploadDir, filename));
+          await fs.promises.writeFile(path.join(config.uploadDir, filename), data);
         }
         res
           .status(201)
@@ -980,6 +1049,25 @@ export function createApp(db, options = {}) {
       }
     },
   );
+  if (options.blobStore?.delete && config.vercel) {
+    admin.delete("/uploads/:filename", requireCsrf, async (req, res) => {
+      const asset = `/uploads/${req.params.filename}`;
+      if (!assetPattern.test(asset)) return res.sendStatus(404);
+      const reference = await db.prepare(`
+        SELECT 1 FROM projects WHERE custom_thumbnail = ?
+        UNION ALL SELECT 1 FROM posts WHERE cover_image = ?
+        UNION ALL SELECT 1 FROM settings WHERE value LIKE ?
+        LIMIT 1
+      `).get(asset, asset, `%${JSON.stringify(asset)}%`);
+      if (reference) {
+        return res.status(409).json({
+          error: { code: "IMAGE_IN_USE", message: "Remove this image from its projects, posts, and settings before deleting it" },
+        });
+      }
+      await options.blobStore.delete(req.params.filename);
+      res.status(204).end();
+    });
+  }
   app.use("/api/admin", admin);
 
   app.use("/api", (_req, res) =>
@@ -997,7 +1085,7 @@ export function createApp(db, options = {}) {
         .json({
           error: {
             code: "FILE_TOO_LARGE",
-            message: "Images must be 10 MB or smaller",
+            message: `Images must be ${uploadLimit / (1024 * 1024)} MB or smaller`,
           },
         });
     if (error instanceof multer.MulterError)

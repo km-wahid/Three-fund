@@ -2,6 +2,7 @@ import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import bcrypt from "bcrypt";
 import request from "supertest";
@@ -215,10 +216,11 @@ test("accepts real images, normalizes to webp, and rejects video", async () => {
     .expect(415);
 });
 
-test("stores and serves production uploads through blob storage", async () => {
+test("optimizes Blob uploads and protects deletion on Vercel", async () => {
   const entries = new Map();
   const blobStore = {
     async set(key, value) { entries.set(key, Buffer.from(value)); },
+    async delete(key) { entries.delete(key); },
     async get(key) {
       const value = entries.get(key);
       return value && value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
@@ -226,6 +228,8 @@ test("stores and serves production uploads through blob storage", async () => {
   };
   const blobApp = createApp(db, {
     blobStore,
+    vercel: true,
+    uploadLimit: 4 * 1024 * 1024,
     origins: [origin],
     disableRateLimit: true,
     production: false,
@@ -236,17 +240,33 @@ test("stores and serves production uploads through blob storage", async () => {
     .set("Origin", origin)
     .send({ email: "admin@example.com", password: "a-strong-password" })
     .expect(200);
-  const image = await sharp({
-    create: { width: 12, height: 12, channels: 3, background: "#830000" },
+  const image = await sharp(randomBytes(1000 * 1000 * 3), {
+    raw: { width: 1000, height: 1000, channels: 3 },
   }).png().toBuffer();
-  const uploaded = await blobAgent
-    .post("/api/admin/upload")
-    .set("Origin", origin)
-    .set("X-CSRF-Token", login.body.data.csrfToken)
-    .attach("image", image, { filename: "frame.png", contentType: "image/png" })
-    .expect(201);
+  const headers = { Origin: origin, "X-CSRF-Token": login.body.data.csrfToken };
+  await request(blobApp).post("/api/admin/upload").set(headers)
+    .attach("image", image, { filename: "frame.png", contentType: "image/png" }).expect(401);
+  await blobAgent.post("/api/admin/upload").set(headers)
+    .attach("image", Buffer.alloc(4 * 1024 * 1024 + 1), { filename: "large.png", contentType: "image/png" }).expect(413);
+  const uploaded = await blobAgent.post("/api/admin/upload").set(headers)
+    .attach("image", image, { filename: "frame.png", contentType: "image/png" }).expect(201);
+
+  const url = uploaded.body.data.url;
   assert.equal(entries.size, 1);
-  await request(blobApp).get(uploaded.body.data.url).expect("Content-Type", /image\/webp/).expect(200);
+  assert.ok(uploaded.body.data.size <= 300_000);
+  await request(blobApp).get(url).expect("Content-Type", /image\/webp/)
+    .expect("Vercel-CDN-Cache-Control", "public, s-maxage=3600").expect(200);
+  await request(blobApp).get("/api/settings")
+    .expect("Vercel-CDN-Cache-Control", "public, s-maxage=60").expect(200);
+
+  const deleteRoute = `/api/admin${url}`;
+  await request(blobApp).delete(deleteRoute).expect(401);
+  await blobAgent.delete(deleteRoute).set("Origin", origin).expect(403);
+  await blobAgent.put("/api/admin/settings").set(headers).send({ logo: url }).expect(200);
+  await blobAgent.delete(deleteRoute).set(headers).expect(409);
+  await blobAgent.put("/api/admin/settings").set(headers).send({ logo: "" }).expect(200);
+  await blobAgent.delete(deleteRoute).set(headers).expect(204);
+  await request(blobApp).get(url).expect(404);
 });
 
 test("persists services and stats settings", async () => {
@@ -345,6 +365,23 @@ test("creates persistent archive categories and subcategories for projects", asy
   const settings = await request(app).get("/api/settings").expect(200);
   assert.deepEqual(settings.body.data.archiveTaxonomy.Editorial, ["Case Studies"]);
   assert.equal(settings.body.data.archiveCovers.Editorial, "/uploads/abcd.webp");
+  const categoryRoute = (name) => `/api/admin/settings/archive-categories/${encodeURIComponent(name)}`;
+  await agent.delete(categoryRoute("Editorial")).set("Origin", origin).set("X-CSRF-Token", csrf).expect(409);
+  await agent.delete(categoryRoute("Case Studies")).set("Origin", origin).set("X-CSRF-Token", csrf).expect(409);
+  await agent.put(categoryRoute("Case Studies")).set("Origin", origin).set("X-CSRF-Token", csrf)
+    .send({ name: "Long Form" }).expect(200);
+  await agent.put(categoryRoute("Editorial")).set("Origin", origin).set("X-CSRF-Token", csrf)
+    .send({ name: "Editorial Work" }).expect(200);
+  const renamed = await request(app).get("/api/settings").expect(200);
+  assert.deepEqual(renamed.body.data.archiveTaxonomy["Editorial Work"], ["Long Form"]);
+  assert.equal(renamed.body.data.archiveCovers["Editorial Work"], "/uploads/abcd.webp");
+  const filtered = await request(app).get("/api/projects").query({ category: "Editorial Work" }).expect(200);
+  assert.deepEqual(filtered.body.data.map(({ category }) => category), ["Long Form"]);
+  await agent.delete(`/api/admin/projects/${project.body.data.id}`).set("Origin", origin).set("X-CSRF-Token", csrf).expect(200);
+  await agent.delete(categoryRoute("Long Form")).set("Origin", origin).set("X-CSRF-Token", csrf).expect(200);
+  const removed = await agent.delete(categoryRoute("Editorial Work")).set("Origin", origin).set("X-CSRF-Token", csrf).expect(200);
+  assert.equal(Object.hasOwn(removed.body.data, "Editorial Work"), false);
+
 });
 
 test("saves, validates, and clears archive category covers", async () => {

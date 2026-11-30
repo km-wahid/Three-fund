@@ -2,50 +2,8 @@ import bcrypt from 'bcrypt'
 import { getDatabase } from '@netlify/database'
 import { defaultSettings } from './defaults.js'
 
-function postgresSql(sql) {
-  let index = 0
-  return sql.replace(/\?/g, () => `$${++index}`)
-}
-
-class PostgresStatement {
-  constructor(pool, sql) {
-    this.pool = pool
-    this.sql = postgresSql(sql)
-  }
-
-  async query(values) {
-    let sql = this.sql
-    if (/^\s*INSERT INTO (projects|posts|users|messages)\b/i.test(sql) && !/\bRETURNING\b/i.test(sql)) sql += ' RETURNING id'
-    return this.pool.query(sql, values)
-  }
-
-  async all(...values) {
-    return (await this.query(values)).rows
-  }
-
-  async get(...values) {
-    return (await this.query(values)).rows[0]
-  }
-
-  async run(...values) {
-    const result = await this.query(values)
-    return { changes: result.rowCount, lastInsertRowid: result.rows[0]?.id }
-  }
-}
-
-export class PostgresAdapter {
-  constructor(pool) {
-    this.pool = pool
-  }
-
-  prepare(sql) {
-    return new PostgresStatement(this.pool, sql)
-  }
-
-  close() {
-    return this.pool.end()
-  }
-}
+import { PostgresAdapter } from './postgres.js'
+export { PostgresAdapter } from './postgres.js'
 
 export async function openNetlifyDatabase() {
   const { pool } = getDatabase()

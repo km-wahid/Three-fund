@@ -1,10 +1,16 @@
+import { extraSiteCopy } from '../shared/site-copy.js'
+import { defaultHeroLabels, defaultHeroLabelSize } from '../shared/hero-labels.js'
 import { createContext, useContext, useEffect, useMemo, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import { api } from './api'
 
 const SiteContext = createContext(null)
 const fallbackSettings = {
+  ...extraSiteCopy,
+  textSizes: {},
   siteName: 'Beyond and Beauty', logo: '', favicon: '',
+  heroLabels: defaultHeroLabels,
+  heroLabelSize: defaultHeroLabelSize,
   heroHeadline: 'Stories shaped in light, sound, and motion.',
   heroSubtitle: 'A portfolio for a filmmaker and video editor.',
   heroImage: '', backgroundVideoUrl: '',
@@ -22,7 +28,7 @@ const fallbackSettings = {
 }
 
 function initialSettings() {
-  try { return JSON.parse(localStorage.getItem('site-settings-cache')) || fallbackSettings }
+  try { return ({ ...fallbackSettings, ...JSON.parse(localStorage.getItem('site-settings-cache')) }) }
   catch { return fallbackSettings }
 }
 
@@ -32,12 +38,16 @@ export function SiteProvider({ children }) {
   const [error, setError] = useState('')
   useEffect(() => {
     let active = true
-    const load = () => api('/api/settings').then((data) => {
-      if (!active) return
-      setSettings(data)
-      localStorage.setItem('site-settings-cache', JSON.stringify(data))
-      setError('')
-    }).catch((reason) => { if (active) setError(reason.message) })
+    const load = () => {
+      const revision = Number(localStorage.getItem('site-settings-updated'))
+      const recentSave = revision > 0 && Date.now() - revision < 60_000
+      return api(recentSave ? `/api/settings?revision=${revision}` : '/api/settings').then((data) => {
+        if (!active) return
+        setSettings({ ...fallbackSettings, ...data })
+        localStorage.setItem('site-settings-cache', JSON.stringify(data))
+        setError('')
+      }).catch((reason) => { if (active) setError(reason.message) })
+    }
     const syncTab = (event) => {
       if (event.key !== 'site-content-updated') return
       load()
@@ -60,13 +70,16 @@ export function SiteProvider({ children }) {
     const root = document.documentElement
     root.style.setProperty('--site-accent', settings.accentColor)
     root.style.setProperty('--site-bg', settings.backgroundColor)
+    root.style.setProperty('--site-header-bg', settings.headerColor || '')
+    root.style.setProperty('--site-footer-bg', settings.footerColor || '')
+    root.style.setProperty('--site-icon', settings.iconColor || '')
     root.style.setProperty('--site-text', settings.textColor)
     root.style.setProperty('--site-font', `'${settings.font}', sans-serif`)
     document.documentElement.dataset.animations = settings.animationsEnabled ? 'on' : 'off'
-    let favicon = document.querySelector('link[rel="icon"]')
-    if (settings.favicon) {
-      if (!favicon) { favicon = document.createElement('link'); favicon.rel = 'icon'; document.head.append(favicon) }
-      favicon.href = settings.favicon
+    const favicon = document.querySelector('link[rel="icon"]')
+    if (favicon) {
+      favicon.dataset.defaultHref ??= favicon.getAttribute('href') || ''
+      favicon.setAttribute('href', settings.favicon || favicon.dataset.defaultHref)
     }
   }, [settings])
   const value = useMemo(() => ({ settings, error }), [settings, error])

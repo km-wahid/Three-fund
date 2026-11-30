@@ -1,7 +1,13 @@
+import { extraSiteCopy } from '../shared/site-copy.js'
+import { defaultHeroLabels, defaultHeroLabelSize } from '../shared/hero-labels.js'
 export const defaultSettings = {
+  ...extraSiteCopy,
+  textSizes: {},
   siteName: 'Beyond and Beauty',
   logo: '',
   favicon: '',
+  heroLabels: defaultHeroLabels,
+  heroLabelSize: defaultHeroLabelSize,
   heroHeadline: 'Stories shaped in light, sound, and motion.',
   heroSubtitle: 'A demo portfolio for a filmmaker and editor. Replace every detail from Studio Admin.',
   heroImage: '',
@@ -25,6 +31,9 @@ export const defaultSettings = {
   footerHeadline: 'Let’s make the frame mean something.',
   accentColor: '#ef4444',
   backgroundColor: '#0b0809',
+  headerColor: '',
+  footerColor: '',
+  iconColor: '',
   textColor: '#f7f2f2',
   font: 'Manrope',
   backgroundMode: 'solid',

@@ -1,9 +1,15 @@
 node_modules/
 dist/
-.env
+.env*
+!.env.example
 data/*.db*
 uploads/*
 !uploads/.gitkeep
 coverage/
 *.log
 .netlify/
+
+.neon
+
+.vercel/
+server/vercel-template.js

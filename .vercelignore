@@ -1,0 +1,10 @@
+.env
+.env.*
+.neon
+.agents/
+.codex/
+.netlify/
+data/
+uploads/
+*.log
+server/vercel-template.js

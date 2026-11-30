@@ -1,3 +1,4 @@
+import { copySize } from '../site-copy'
 import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { archiveCategoriesFor, archiveCategory, mediaArchives } from '../../shared/media-archives'
@@ -49,7 +50,7 @@ export default function Portfolio() {
 
   return <section className="portfolio-archive">
     <header className="archive-head">
-      <h1>{settings.portfolioTitle}</h1>
+      <h1 style={copySize(settings, "portfolioTitle")}>{settings.portfolioTitle}</h1>
       <div className="filter-bar" role="group" aria-label="Archive categories">
         {['All', ...groups, campaign].map((name) => {
           const active = (group || selected) === name
@@ -70,29 +71,29 @@ export default function Portfolio() {
           const image = settings.archiveCovers?.[name] || thumbnail || (name === 'Video Production' ? '/cinema-camera-hero-640.webp' : '')
           return <Link key={name} className="archive-category-tile" to={`/portfolio?${new URLSearchParams({ category: name })}`}>
             {image ? <img src={image} alt="" /> : <span className="archive-category-icon" aria-hidden="true">{icon}</span>}
-            <div className="archive-category-caption"><div><h2>{name}</h2>{description && <p>{description}</p>}</div><span aria-hidden="true">→</span></div>
+            <div className="archive-category-caption"><div><h2 style={copySize(settings, "archiveCategoryName")}>{name}</h2>{description && <p>{description}</p>}</div><span aria-hidden="true">→</span></div>
           </Link>
         })}
       </div>}
 
       <section className="archive-projects" aria-labelledby="archive-projects-heading">
         <div className="archive-projects-heading">
-          <h2 id="archive-projects-heading">{overview ? 'Featured Projects' : selected === 'All' ? 'All Projects' : selected}</h2>
-          {overview && <Link to="/portfolio?view=projects">View All Projects <span aria-hidden="true">→</span></Link>}
+          <h2 id="archive-projects-heading" style={copySize(settings, overview ? "archiveFeaturedLabel" : "archiveAllLabel")}>{overview ? settings.archiveFeaturedLabel : selected === "All" ? settings.archiveAllLabel : selected}</h2>
+          {overview && <Link to="/portfolio?view=projects" style={copySize(settings, "archiveViewAllLabel")}>{settings.archiveViewAllLabel} <span aria-hidden="true">→</span></Link>}
         </div>
-        {loading ? <PageLoader /> : error ? <PageState title="The work could not be loaded." text={error} /> : <ArchiveProjects projects={overview ? featured : projects} empty={overview ? 'No featured projects yet.' : 'No projects in this category yet.'} />}
+        {loading ? <PageLoader /> : error ? <PageState title="The work could not be loaded." text={error} /> : <ArchiveProjects settings={settings} projects={overview ? featured : projects} empty={overview ? 'No featured projects yet.' : 'No projects in this category yet.'} />}
       </section>
     </div>
   </section>
 }
 
-function ArchiveProjects({ projects, empty }) {
+function ArchiveProjects({ projects, empty, settings }) {
   if (!projects.length) return <p className="public-empty">{empty}</p>
   return <div className="archive-tile-grid">
     {projects.map((project, index) => <Link key={project.id} to={`/portfolio/${project.slug}`} className="archive-project-tile">
       <img src={project.thumbnailUrl} alt="" loading={index < 5 ? 'eager' : 'lazy'} />
       <div className="archive-project-caption">
-        <div><small>{project.category}</small><h3>{project.title}</h3></div>
+        <div><small>{project.category}</small><h3 style={copySize(settings, "archiveProjectTitle")}>{project.title}</h3></div>
         {project.duration && <span>{project.duration}</span>}
       </div>
     </Link>)}

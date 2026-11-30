@@ -21,7 +21,7 @@ export function Reveal({ as: Tag = 'div', stagger = 0, className = '', children,
   return <Tag ref={ref} className={`reveal ${visible ? 'is-visible' : ''} ${className}`.trim()} style={{ '--reveal-delay': `${stagger}ms`, ...style }} {...props}>{children}</Tag>
 }
 
-export function CountUp({ value, suffix = '' }) {
+export function CountUp({ value, suffix = '', style }) {
   const { settings } = useSite()
   const ref = useRef(null)
   const target = Math.max(0, Number(value) || 0)
@@ -49,7 +49,7 @@ export function CountUp({ value, suffix = '' }) {
     }
     return () => cancelAnimationFrame(frame)
   }, [staticMode, target])
-  return <strong ref={ref}>{display.toLocaleString()}{suffix}</strong>
+  return <strong ref={ref} style={style}>{display.toLocaleString()}{suffix}</strong>
 }
 
 export function BackgroundLayer() {
